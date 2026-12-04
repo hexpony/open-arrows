@@ -1,5 +1,66 @@
 import { X } from 'lucide-react';
 
+function AudioRow({
+  label,
+  description,
+  checked,
+  volume,
+  onToggle,
+  onChangeVolume,
+}) {
+  const pct = Math.round(volume * 100);
+  return (
+    <div className="py-2.5">
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-sm font-medium text-[#111827]">{label}</div>
+          <div className="text-xs text-[#64748B]">{description}</div>
+        </div>
+
+        <button
+          type="button"
+          role="switch"
+          aria-checked={checked}
+          onClick={onToggle}
+          className={`relative w-12 h-7 rounded-full shrink-0 border-2 transition-colors cursor-pointer ${
+            checked
+              ? 'bg-[#4C6EF5] border-[#3B5BDB]'
+              : 'bg-[#E2E8F0] border-[#CBD5E1]'
+          }`}
+        >
+          <span
+            className={`block w-5 h-5 rounded-full bg-white shadow-[0_2px_0_rgba(15,23,42,0.18)] transition-transform ${
+              checked ? 'translate-x-[22px]' : 'translate-x-[2px]'
+            }`}
+          />
+        </button>
+      </div>
+
+      <div
+        className={`mt-2.5 flex items-center gap-2.5 transition-opacity ${
+          checked ? 'opacity-100' : 'opacity-40 pointer-events-none'
+        }`}
+      >
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={1}
+          value={pct}
+          disabled={!checked}
+          onChange={(e) => onChangeVolume(Number(e.target.value) / 100)}
+          aria-label={`${label} volume`}
+          className="game-slider flex-1 cursor-pointer"
+          style={{ '--slider-pct': `${pct}%` }}
+        />
+        <span className="w-9 text-right font-mono-tabular text-[11px] font-bold text-[#64748B]">
+          {pct}%
+        </span>
+      </div>
+    </div>
+  );
+}
+
 function ToggleRow({ label, description, checked, onToggle }) {
   return (
     <div className="flex items-center justify-between gap-3 py-2.5">
@@ -79,11 +140,19 @@ const ARROW_SIZE_OPTIONS = [
 
 export function SettingsModal({
   open,
+  bgmEnabled,
+  sfxEnabled,
+  bgmVolume,
+  sfxVolume,
   hapticsEnabled,
   reducedMotion,
   arrowCap,
   arrowSize,
   onClose,
+  onToggleBgm,
+  onToggleSfx,
+  onChangeBgmVolume,
+  onChangeSfxVolume,
   onToggleHaptics,
   onToggleReducedMotion,
   onChangeArrowCap,
@@ -100,7 +169,7 @@ export function SettingsModal({
       aria-labelledby="settings-heading"
     >
       <div
-        className="animate-game-pop w-full max-w-xs rounded-3xl bg-white border-2 border-[#CBD5E1] border-b-[6px] border-b-[#94A3B8] p-5 shadow-[0_20px_44px_rgba(15,23,42,0.18)]"
+        className="animate-game-pop w-full max-w-xs max-h-[88vh] overflow-y-auto rounded-3xl bg-white border-2 border-[#CBD5E1] border-b-[6px] border-b-[#94A3B8] p-5 shadow-[0_20px_44px_rgba(15,23,42,0.18)]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between mb-3">
@@ -121,6 +190,24 @@ export function SettingsModal({
         </div>
 
         <div className="divide-y divide-[#F1F5F9]">
+          <AudioRow
+            label="Background Music"
+            description="Ambient puzzle soundtrack"
+            checked={bgmEnabled}
+            volume={bgmVolume}
+            onToggle={onToggleBgm}
+            onChangeVolume={onChangeBgmVolume}
+          />
+
+          <AudioRow
+            label="Sound Effects"
+            description="Arrow taps, bumps, and chimes"
+            checked={sfxEnabled}
+            volume={sfxVolume}
+            onToggle={onToggleSfx}
+            onChangeVolume={onChangeSfxVolume}
+          />
+
           <ToggleRow
             label="Haptics"
             description="Vibrate on tap and collision"
@@ -151,6 +238,10 @@ export function SettingsModal({
             onChange={onChangeArrowSize}
           />
         </div>
+
+        <p className="mt-3 pt-2.5 border-t border-[#F1F5F9] text-center text-[10px] font-medium text-[#94A3B8]">
+          Music: &ldquo;Good Morning&rdquo; by Cakeflaps (CC0)
+        </p>
       </div>
     </div>
   );

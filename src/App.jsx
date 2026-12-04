@@ -3,6 +3,7 @@ import { BottomDock } from './components/BottomDock.jsx';
 import { GameOverlays, RestartConfirmModal } from './components/GameOverlays.jsx';
 import { SettingsModal } from './components/SettingsModal.jsx';
 import { TopBar } from './components/TopBar.jsx';
+import { gameAudio } from './game/audio.jsx';
 import { generateLevel } from './game/levelGenerator.js';
 import { PixiArrowsEngine } from './game/PixiArrowsEngine.js';
 import { createRandomSeed } from './game/rng.js';
@@ -26,6 +27,13 @@ function clampGridDim(val, fallback) {
   return fallback;
 }
 
+function clampVolume(val, fallback) {
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return Math.max(0, Math.min(1, Math.round(val * 100) / 100));
+  }
+  return fallback;
+}
+
 function normalizeDifficulty(val) {
   if (typeof val === 'number' && Number.isFinite(val)) {
     return Math.max(1, Math.min(9, Math.round(val)));
@@ -43,6 +51,10 @@ function loadPrefs() {
     customMode: false,
     customCols: 20,
     customRows: 20,
+    bgmEnabled: true,
+    sfxEnabled: true,
+    bgmVolume: 0.25,
+    sfxVolume: 0.75,
     hapticsEnabled: true,
     arrowCap: 'square',
     arrowSize: 'medium',
@@ -62,6 +74,12 @@ function loadPrefs() {
       customMode: typeof parsed.customMode === 'boolean' ? parsed.customMode : false,
       customCols: clampGridDim(parsed.customCols, 20),
       customRows: clampGridDim(parsed.customRows, 20),
+      bgmEnabled:
+        typeof parsed.bgmEnabled === 'boolean' ? parsed.bgmEnabled : true,
+      sfxEnabled:
+        typeof parsed.sfxEnabled === 'boolean' ? parsed.sfxEnabled : true,
+      bgmVolume: clampVolume(parsed.bgmVolume, defaults.bgmVolume),
+      sfxVolume: clampVolume(parsed.sfxVolume, defaults.sfxVolume),
       hapticsEnabled:
         typeof parsed.hapticsEnabled === 'boolean'
           ? parsed.hapticsEnabled
@@ -90,6 +108,10 @@ export default function App() {
   const [customMode, setCustomMode] = useState(initialPrefs.customMode);
   const [customCols, setCustomCols] = useState(initialPrefs.customCols);
   const [customRows, setCustomRows] = useState(initialPrefs.customRows);
+  const [bgmEnabled, setBgmEnabled] = useState(initialPrefs.bgmEnabled);
+  const [sfxEnabled, setSfxEnabled] = useState(initialPrefs.sfxEnabled);
+  const [bgmVolume, setBgmVolume] = useState(initialPrefs.bgmVolume);
+  const [sfxVolume, setSfxVolume] = useState(initialPrefs.sfxVolume);
   const [hapticsEnabled, setHapticsEnabled] = useState(
     initialPrefs.hapticsEnabled
   );
@@ -146,6 +168,10 @@ export default function App() {
           customMode,
           customCols,
           customRows,
+          bgmEnabled,
+          sfxEnabled,
+          bgmVolume,
+          sfxVolume,
           hapticsEnabled,
           reducedMotion,
           arrowCap,
@@ -161,11 +187,48 @@ export default function App() {
     customMode,
     customCols,
     customRows,
+    bgmEnabled,
+    sfxEnabled,
+    bgmVolume,
+    sfxVolume,
     hapticsEnabled,
     reducedMotion,
     arrowCap,
     arrowSize,
   ]);
+
+  useEffect(() => {
+    gameAudio.setBgmEnabled(bgmEnabled);
+  }, [bgmEnabled]);
+
+  useEffect(() => {
+    gameAudio.setSfxEnabled(sfxEnabled);
+  }, [sfxEnabled]);
+
+  useEffect(() => {
+    gameAudio.setBgmVolume(bgmVolume);
+  }, [bgmVolume]);
+
+  useEffect(() => {
+    gameAudio.setSfxVolume(sfxVolume);
+  }, [sfxVolume]);
+
+  useEffect(() => {
+    const unlockOnce = () => {
+      gameAudio.unlock();
+    };
+    const onVisibilityChange = () => {
+      gameAudio.setHidden(document.hidden);
+    };
+    window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
+    window.addEventListener('keydown', unlockOnce, { once: true });
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pointerdown', unlockOnce);
+      window.removeEventListener('keydown', unlockOnce);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
 
   useEffect(() => {
     engineRef.current?.setHapticsEnabled(hapticsEnabled);
@@ -191,7 +254,11 @@ export default function App() {
       onSnapshot: (next) => {
         setSnapshot(next);
       },
+      onEscape: () => {
+        gameAudio.playEscape();
+      },
       onCollision: () => {
+        gameAudio.playCollision();
         if (maxHeartsRef.current > 0) {
           const nextHearts = Math.max(0, heartsRef.current - 1);
           heartsRef.current = nextHearts;
@@ -201,6 +268,7 @@ export default function App() {
           if (nextHearts === 0) {
             engine.setInteractive(false);
             window.setTimeout(() => {
+              gameAudio.playLose();
               setPhase('lost');
             }, 280);
           }
@@ -209,6 +277,7 @@ export default function App() {
       onLevelComplete: (stats) => {
         setLastStats(stats);
         engine.setInteractive(false);
+        gameAudio.playWin();
         setPhase('won');
       },
     });
@@ -272,6 +341,7 @@ export default function App() {
   );
 
   const handlePlay = useCallback(() => {
+    gameAudio.playUiTap();
     const configKey = customMode
       ? `custom:${customCols}x${customRows}`
       : `preset:${difficulty}`;
@@ -305,10 +375,13 @@ export default function App() {
   }, [buildLevel, loadNewLevel]);
 
   const handleHint = useCallback(() => {
-    engineRef.current?.triggerHint();
+    if (engineRef.current?.triggerHint()) {
+      gameAudio.playHint();
+    }
   }, []);
 
   const handleToggleGrid = useCallback(() => {
+    gameAudio.playUiTap();
     setShowGrid((prev) => !prev);
   }, []);
 
@@ -341,7 +414,24 @@ export default function App() {
     setCustomRows(clampGridDim(nextRows, 20));
   }, []);
 
+  const handleToggleBgm = useCallback(() => {
+    gameAudio.playUiTap();
+    setBgmEnabled((prev) => !prev);
+  }, []);
+
+  const handleToggleSfx = useCallback(() => {
+    setSfxEnabled((prev) => {
+      const next = !prev;
+      if (next) {
+        gameAudio.setSfxEnabled(true);
+        gameAudio.playUiTap();
+      }
+      return next;
+    });
+  }, []);
+
   const handleToggleHaptics = useCallback(() => {
+    gameAudio.playUiTap();
     setHapticsEnabled((prev) => !prev);
   }, []);
 
@@ -467,11 +557,19 @@ export default function App() {
       {/* Centered Settings Modal */}
       <SettingsModal
         open={settingsOpen}
+        bgmEnabled={bgmEnabled}
+        sfxEnabled={sfxEnabled}
+        bgmVolume={bgmVolume}
+        sfxVolume={sfxVolume}
         hapticsEnabled={hapticsEnabled}
         reducedMotion={reducedMotion}
         arrowCap={arrowCap}
         arrowSize={arrowSize}
         onClose={() => setSettingsOpen(false)}
+        onToggleBgm={handleToggleBgm}
+        onToggleSfx={handleToggleSfx}
+        onChangeBgmVolume={setBgmVolume}
+        onChangeSfxVolume={setSfxVolume}
         onToggleHaptics={handleToggleHaptics}
         onToggleReducedMotion={handleToggleReducedMotion}
         onChangeArrowCap={setArrowCap}
