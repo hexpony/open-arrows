@@ -1,22 +1,51 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BottomDock } from './components/BottomDock.jsx';
-import { GameOverlays } from './components/GameOverlays.jsx';
+import { GameOverlays, RestartConfirmModal } from './components/GameOverlays.jsx';
 import { SettingsModal } from './components/SettingsModal.jsx';
 import { TopBar } from './components/TopBar.jsx';
 import { generateLevel } from './game/levelGenerator.js';
 import { PixiArrowsEngine } from './game/PixiArrowsEngine.js';
 import { createRandomSeed } from './game/rng.js';
 
-const MAX_HEARTS = 3;
+const DEFAULT_MAX_HEARTS = 3;
 const STORAGE_KEY = 'open-arrows:v1.2';
-const VALID_DIFFICULTIES = ['auto', 'easy', 'normal', 'hard', 'nightmare'];
+const VALID_ARROW_CAPS = ['round', 'square'];
+const VALID_ARROW_SIZES = ['small', 'medium', 'large'];
+
+function normalizeHearts(val) {
+  if (typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= 99) {
+    return val;
+  }
+  return DEFAULT_MAX_HEARTS;
+}
+
+function clampGridDim(val, fallback) {
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return Math.max(1, Math.min(999, Math.round(val)));
+  }
+  return fallback;
+}
+
+function normalizeDifficulty(val) {
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return Math.max(1, Math.min(9, Math.round(val)));
+  }
+  if (val === 'easy') return 3;
+  if (val === 'hard') return 6;
+  if (val === 'nightmare') return 9;
+  return 4;
+}
 
 function loadPrefs() {
   const defaults = {
-    levelNumber: 1,
-    mode: 'classic',
-    difficulty: 'auto',
+    maxHearts: DEFAULT_MAX_HEARTS,
+    difficulty: 4,
+    customMode: false,
+    customCols: 20,
+    customRows: 20,
     hapticsEnabled: true,
+    arrowCap: 'square',
+    arrowSize: 'medium',
     reducedMotion:
       typeof window !== 'undefined' &&
       window.matchMedia &&
@@ -28,18 +57,21 @@ function loadPrefs() {
     if (!raw) return defaults;
     const parsed = JSON.parse(raw);
     return {
-      levelNumber:
-        typeof parsed.levelNumber === 'number' && parsed.levelNumber >= 1
-          ? Math.floor(parsed.levelNumber)
-          : 1,
-      mode: parsed.mode === 'zen' ? 'zen' : 'classic',
-      difficulty: VALID_DIFFICULTIES.includes(parsed.difficulty)
-        ? parsed.difficulty
-        : 'auto',
+      maxHearts: normalizeHearts(parsed.maxHearts),
+      difficulty: normalizeDifficulty(parsed.difficulty),
+      customMode: typeof parsed.customMode === 'boolean' ? parsed.customMode : false,
+      customCols: clampGridDim(parsed.customCols, 20),
+      customRows: clampGridDim(parsed.customRows, 20),
       hapticsEnabled:
         typeof parsed.hapticsEnabled === 'boolean'
           ? parsed.hapticsEnabled
           : true,
+      arrowCap: VALID_ARROW_CAPS.includes(parsed.arrowCap)
+        ? parsed.arrowCap
+        : defaults.arrowCap,
+      arrowSize: VALID_ARROW_SIZES.includes(parsed.arrowSize)
+        ? parsed.arrowSize
+        : defaults.arrowSize,
       reducedMotion:
         typeof parsed.reducedMotion === 'boolean'
           ? parsed.reducedMotion
@@ -53,27 +85,31 @@ function loadPrefs() {
 export default function App() {
   const initialPrefs = useRef(loadPrefs()).current;
 
-  const [mode, setMode] = useState(initialPrefs.mode);
+  const [maxHearts, setMaxHearts] = useState(initialPrefs.maxHearts);
   const [difficulty, setDifficulty] = useState(initialPrefs.difficulty);
+  const [customMode, setCustomMode] = useState(initialPrefs.customMode);
+  const [customCols, setCustomCols] = useState(initialPrefs.customCols);
+  const [customRows, setCustomRows] = useState(initialPrefs.customRows);
   const [hapticsEnabled, setHapticsEnabled] = useState(
     initialPrefs.hapticsEnabled
   );
   const [reducedMotion, setReducedMotion] = useState(
     initialPrefs.reducedMotion
   );
+  const [arrowCap, setArrowCap] = useState(initialPrefs.arrowCap);
+  const [arrowSize, setArrowSize] = useState(initialPrefs.arrowSize);
 
   const [phase, setPhase] = useState('home');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
 
+  const deferInitialGen =
+    initialPrefs.customMode || initialPrefs.difficulty > 6;
   const [level, setLevel] = useState(() =>
-    generateLevel(
-      initialPrefs.levelNumber,
-      createRandomSeed(),
-      initialPrefs.difficulty
-    )
+    generateLevel(1, createRandomSeed(), deferInitialGen ? 1 : initialPrefs.difficulty)
   );
   const [showGrid, setShowGrid] = useState(() => level.cols <= 10);
-  const [hearts, setHearts] = useState(MAX_HEARTS);
+  const [hearts, setHearts] = useState(initialPrefs.maxHearts);
   const [heartShakeKey, setHeartShakeKey] = useState(0);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [lastStats, setLastStats] = useState({ moves: 0, mistakes: 0 });
@@ -89,12 +125,14 @@ export default function App() {
 
   const hostRef = useRef(null);
   const engineRef = useRef(null);
-  const modeRef = useRef(mode);
+  const maxHeartsRef = useRef(maxHearts);
   const phaseRef = useRef(phase);
   const heartsRef = useRef(hearts);
-  const levelStartRef = useRef(Date.now());
+  const generatedConfigRef = useRef(
+    deferInitialGen ? null : `preset:${initialPrefs.difficulty}`
+  );
 
-  modeRef.current = mode;
+  maxHeartsRef.current = maxHearts;
   phaseRef.current = phase;
   heartsRef.current = hearts;
 
@@ -103,17 +141,31 @@ export default function App() {
       window.localStorage.setItem(
         STORAGE_KEY,
         JSON.stringify({
-          levelNumber: level.levelNumber,
-          mode,
+          maxHearts,
           difficulty,
+          customMode,
+          customCols,
+          customRows,
           hapticsEnabled,
           reducedMotion,
+          arrowCap,
+          arrowSize,
         })
       );
     } catch {
       // Ignore storage errors
     }
-  }, [level.levelNumber, mode, difficulty, hapticsEnabled, reducedMotion]);
+  }, [
+    maxHearts,
+    difficulty,
+    customMode,
+    customCols,
+    customRows,
+    hapticsEnabled,
+    reducedMotion,
+    arrowCap,
+    arrowSize,
+  ]);
 
   useEffect(() => {
     engineRef.current?.setHapticsEnabled(hapticsEnabled);
@@ -124,6 +176,14 @@ export default function App() {
   }, [reducedMotion]);
 
   useEffect(() => {
+    engineRef.current?.setArrowCap(arrowCap);
+  }, [arrowCap]);
+
+  useEffect(() => {
+    engineRef.current?.setArrowSize(arrowSize);
+  }, [arrowSize]);
+
+  useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
 
@@ -132,7 +192,7 @@ export default function App() {
         setSnapshot(next);
       },
       onCollision: () => {
-        if (modeRef.current === 'classic') {
+        if (maxHeartsRef.current > 0) {
           const nextHearts = Math.max(0, heartsRef.current - 1);
           heartsRef.current = nextHearts;
           setHearts(nextHearts);
@@ -147,11 +207,6 @@ export default function App() {
         }
       },
       onLevelComplete: (stats) => {
-        const secs = Math.max(
-          1,
-          Math.round((Date.now() - levelStartRef.current) / 1000)
-        );
-        setElapsedSeconds(secs);
         setLastStats(stats);
         engine.setInteractive(false);
         setPhase('won');
@@ -161,6 +216,8 @@ export default function App() {
     engineRef.current = engine;
     engine.setHapticsEnabled(initialPrefs.hapticsEnabled);
     engine.setReducedMotion(initialPrefs.reducedMotion);
+    engine.setArrowCap(initialPrefs.arrowCap);
+    engine.setArrowSize(initialPrefs.arrowSize);
     engine.setShowGrid(level.cols <= 10);
     engine.loadLevel(level);
     engine.setInteractive(false);
@@ -174,8 +231,18 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    engineRef.current?.setInteractive(phase === 'playing' && !settingsOpen);
-  }, [phase, settingsOpen]);
+    engineRef.current?.setInteractive(
+      phase === 'playing' && !settingsOpen && !restartConfirmOpen
+    );
+  }, [phase, settingsOpen, restartConfirmOpen]);
+
+  useEffect(() => {
+    if (phase !== 'playing' || settingsOpen || restartConfirmOpen) return;
+    const id = window.setInterval(() => {
+      setElapsedSeconds((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [phase, settingsOpen, restartConfirmOpen]);
 
   useEffect(() => {
     engineRef.current?.setShowGrid(showGrid);
@@ -183,11 +250,12 @@ export default function App() {
 
   const loadNewLevel = useCallback((nextLevel, startPlaying = true) => {
     setLevel(nextLevel);
-    setHearts(MAX_HEARTS);
-    heartsRef.current = MAX_HEARTS;
+    const nextMax = maxHeartsRef.current;
+    setHearts(nextMax);
+    heartsRef.current = nextMax;
     setHeartShakeKey(0);
+    setElapsedSeconds(0);
     setShowGrid(nextLevel.cols <= 10);
-    levelStartRef.current = Date.now();
     engineRef.current?.setShowGrid(nextLevel.cols <= 10);
     engineRef.current?.loadLevel(nextLevel);
     if (startPlaying) {
@@ -195,33 +263,46 @@ export default function App() {
     }
   }, []);
 
+  const buildLevel = useCallback(
+    (seedValue) => {
+      const dims = customMode ? { cols: customCols, rows: customRows } : null;
+      return generateLevel(1, seedValue, difficulty, dims);
+    },
+    [customMode, customCols, customRows, difficulty]
+  );
+
   const handlePlay = useCallback(() => {
-    levelStartRef.current = Date.now();
+    const configKey = customMode
+      ? `custom:${customCols}x${customRows}`
+      : `preset:${difficulty}`;
+    if (generatedConfigRef.current !== configKey) {
+      generatedConfigRef.current = configKey;
+      const fresh = buildLevel(createRandomSeed());
+      loadNewLevel(fresh, true);
+      return;
+    }
     setPhase('playing');
-  }, []);
+  }, [customMode, customCols, customRows, difficulty, buildLevel, loadNewLevel]);
 
   const handleRestartLevel = useCallback(() => {
-    const same = generateLevel(level.levelNumber, level.seed, difficulty);
+    setRestartConfirmOpen(false);
+    const same = buildLevel(level.seed);
     loadNewLevel(same, true);
-  }, [level.levelNumber, level.seed, difficulty, loadNewLevel]);
+  }, [level.seed, buildLevel, loadNewLevel]);
+
+  const handleRequestRestart = useCallback(() => {
+    setRestartConfirmOpen(true);
+  }, []);
 
   const handleNewRandomLevel = useCallback(() => {
-    const fresh = generateLevel(
-      level.levelNumber,
-      createRandomSeed(),
-      difficulty
-    );
+    const fresh = buildLevel(createRandomSeed());
     loadNewLevel(fresh, true);
-  }, [level.levelNumber, difficulty, loadNewLevel]);
+  }, [buildLevel, loadNewLevel]);
 
   const handleNextLevel = useCallback(() => {
-    const next = generateLevel(
-      level.levelNumber + 1,
-      createRandomSeed(),
-      difficulty
-    );
+    const next = buildLevel(createRandomSeed());
     loadNewLevel(next, true);
-  }, [level.levelNumber, difficulty, loadNewLevel]);
+  }, [buildLevel, loadNewLevel]);
 
   const handleHint = useCallback(() => {
     engineRef.current?.triggerHint();
@@ -235,26 +316,30 @@ export default function App() {
     engineRef.current?.resetCamera(true);
   }, []);
 
-  const handleSelectMode = useCallback((nextMode) => {
-    setMode(nextMode);
-    if (nextMode === 'classic' && heartsRef.current === 0) {
-      setHearts(MAX_HEARTS);
-      heartsRef.current = MAX_HEARTS;
-    }
+  const handleSelectMaxHearts = useCallback((nextCount) => {
+    const normalized = normalizeHearts(nextCount);
+    setMaxHearts(normalized);
+    maxHeartsRef.current = normalized;
+    setHearts(normalized);
+    heartsRef.current = normalized;
   }, []);
 
   const handleSelectDifficulty = useCallback(
     (nextDiff) => {
       setDifficulty(nextDiff);
-      const fresh = generateLevel(
-        level.levelNumber,
-        createRandomSeed(),
-        nextDiff
-      );
-      loadNewLevel(fresh, phaseRef.current === 'playing');
+      if (phaseRef.current === 'playing' && !customMode) {
+        generatedConfigRef.current = `preset:${nextDiff}`;
+        const fresh = generateLevel(1, createRandomSeed(), nextDiff);
+        loadNewLevel(fresh, true);
+      }
     },
-    [level.levelNumber, loadNewLevel]
+    [customMode, loadNewLevel]
   );
+
+  const handleChangeCustomSize = useCallback((nextCols, nextRows) => {
+    setCustomCols(clampGridDim(nextCols, 20));
+    setCustomRows(clampGridDim(nextRows, 20));
+  }, []);
 
   const handleToggleHaptics = useCallback(() => {
     setHapticsEnabled((prev) => !prev);
@@ -264,15 +349,20 @@ export default function App() {
     setReducedMotion((prev) => !prev);
   }, []);
 
-  const handleResetProgress = useCallback(() => {
-    const fresh = generateLevel(1, createRandomSeed(), difficulty);
-    loadNewLevel(fresh, phaseRef.current === 'playing');
-    setSettingsOpen(false);
-  }, [difficulty, loadNewLevel]);
-
   useEffect(() => {
     const onKeyDown = (e) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === 'Escape' && restartConfirmOpen) {
+        setRestartConfirmOpen(false);
+        return;
+      }
+      if (restartConfirmOpen) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          handleRestartLevel();
+        }
+        return;
+      }
       if (e.key === 'Escape' && settingsOpen) {
         setSettingsOpen(false);
         return;
@@ -282,7 +372,7 @@ export default function App() {
       const k = e.key.toLowerCase();
       if (phase === 'playing') {
         if (k === 'h') handleHint();
-        else if (k === 'r') handleRestartLevel();
+        else if (k === 'r') handleRequestRestart();
         else if (k === 'n') handleNewRandomLevel();
         else if (k === 'g') handleToggleGrid();
         else if (k === '0') handleResetCamera();
@@ -301,8 +391,10 @@ export default function App() {
   }, [
     phase,
     settingsOpen,
+    restartConfirmOpen,
     handleHint,
     handleRestartLevel,
+    handleRequestRestart,
     handleNewRandomLevel,
     handleToggleGrid,
     handleResetCamera,
@@ -321,16 +413,13 @@ export default function App() {
       {/* Gameplay Top Bar (No logo/title) */}
       {phase !== 'home' && (
         <TopBar
-          levelNumber={level.levelNumber}
-          difficultyLabel={level.difficultyLabel}
-          isAutoDifficulty={difficulty === 'auto'}
+          elapsedSeconds={elapsedSeconds}
           remainingArrows={snapshot.remainingArrows}
           hearts={hearts}
-          maxHearts={MAX_HEARTS}
+          maxHearts={maxHearts}
           heartShakeKey={heartShakeKey}
-          mode={mode}
           onBackHome={() => setPhase('home')}
-          onRestart={handleRestartLevel}
+          onRestart={handleRequestRestart}
           onOpenSettings={() => setSettingsOpen(true)}
         />
       )}
@@ -343,7 +432,6 @@ export default function App() {
           isCameraTransformed={snapshot.isTransformed}
           onHint={handleHint}
           onToggleGrid={handleToggleGrid}
-          onNewRandom={handleNewRandomLevel}
           onResetCamera={handleResetCamera}
         />
       )}
@@ -351,33 +439,43 @@ export default function App() {
       {/* Home, Victory, and Game Over Overlays */}
       <GameOverlays
         phase={phase}
-        levelNumber={level.levelNumber}
         difficulty={difficulty}
         difficultyLabel={level.difficultyLabel}
-        mode={mode}
+        customMode={customMode}
+        customCols={customCols}
+        customRows={customRows}
+        maxHearts={maxHearts}
         elapsedSeconds={elapsedSeconds}
         lastStats={lastStats}
         onPlay={handlePlay}
         onSelectDifficulty={handleSelectDifficulty}
-        onSelectMode={handleSelectMode}
+        onToggleCustomMode={setCustomMode}
+        onChangeCustomSize={handleChangeCustomSize}
+        onSelectMaxHearts={handleSelectMaxHearts}
         onOpenSettings={() => setSettingsOpen(true)}
         onNextLevel={handleNextLevel}
         onRetryLevel={handleRestartLevel}
         onNewRandomLevel={handleNewRandomLevel}
       />
 
+      <RestartConfirmModal
+        open={restartConfirmOpen}
+        onCancel={() => setRestartConfirmOpen(false)}
+        onConfirm={handleRestartLevel}
+      />
+
       {/* Centered Settings Modal */}
       <SettingsModal
         open={settingsOpen}
-        showGrid={showGrid}
         hapticsEnabled={hapticsEnabled}
         reducedMotion={reducedMotion}
-        levelNumber={level.levelNumber}
+        arrowCap={arrowCap}
+        arrowSize={arrowSize}
         onClose={() => setSettingsOpen(false)}
-        onToggleGrid={handleToggleGrid}
         onToggleHaptics={handleToggleHaptics}
         onToggleReducedMotion={handleToggleReducedMotion}
-        onResetProgress={handleResetProgress}
+        onChangeArrowCap={setArrowCap}
+        onChangeArrowSize={setArrowSize}
       />
     </main>
   );

@@ -1,7 +1,8 @@
 import { Application, Container, Graphics } from 'pixi.js';
 import { DIR_VECTORS } from './levelGenerator.js';
 
-const CELL_SIZE = 48;
+const CELL_SIZE = 30;
+const STATIC_CHUNK_SIZE = 48;
 const MIN_ZOOM = 0.65;
 const MAX_ZOOM = 3.2;
 const DRAG_THRESHOLD_PX = 8;
@@ -98,7 +99,8 @@ export class PixiArrowsEngine {
     this.worldContainer = new Container();
     this.gridGraphics = new Graphics();
     this.hintGraphics = new Graphics();
-    this.staticArrowsGraphics = new Graphics();
+    this.staticContainer = new Container();
+    this.staticChunks = [];
     this.activeArrowsGraphics = new Graphics();
     this.fxGraphics = new Graphics();
 
@@ -111,6 +113,8 @@ export class PixiArrowsEngine {
     this.interactiveEnabled = false;
     this.showGrid = true;
     this.hapticsEnabled = true;
+    this.arrowCap = 'square';
+    this.arrowSize = 'medium';
     this.hoveredArrowId = null;
     this.hintedArrowId = null;
     this.hintClock = 0;
@@ -196,7 +200,7 @@ export class PixiArrowsEngine {
 
     this.worldContainer.addChild(this.gridGraphics);
     this.worldContainer.addChild(this.hintGraphics);
-    this.worldContainer.addChild(this.staticArrowsGraphics);
+    this.worldContainer.addChild(this.staticContainer);
     this.worldContainer.addChild(this.activeArrowsGraphics);
     this.worldContainer.addChild(this.fxGraphics);
     this.app.stage.addChild(this.worldContainer);
@@ -267,6 +271,47 @@ export class PixiArrowsEngine {
     }
   }
 
+  markArrowChunkDirty(arrowId) {
+    const chunkIdx = Math.floor(arrowId / STATIC_CHUNK_SIZE);
+    const chunk = this.staticChunks[chunkIdx];
+    if (chunk) {
+      chunk.dirty = true;
+      this.staticDirty = true;
+    }
+  }
+
+  markAllChunksDirty() {
+    for (let i = 0; i < this.staticChunks.length; i++) {
+      this.staticChunks[i].dirty = true;
+    }
+    this.staticDirty = true;
+  }
+
+  setArrowCap(cap) {
+    const next = cap === 'round' ? 'round' : 'square';
+    if (this.arrowCap === next) return;
+    this.arrowCap = next;
+    this.markAllChunksDirty();
+    if (this.ready) {
+      this.rebuildStaticBatch();
+      this.drawDynamicArrows();
+      this.requestFrame();
+    }
+  }
+
+  setArrowSize(size) {
+    const next =
+      size === 'small' || size === 'large' ? size : 'medium';
+    if (this.arrowSize === next) return;
+    this.arrowSize = next;
+    this.markAllChunksDirty();
+    if (this.ready) {
+      this.rebuildStaticBatch();
+      this.drawDynamicArrows();
+      this.requestFrame();
+    }
+  }
+
   loadLevel(level) {
     this.level = level;
     if (!this.ready) return;
@@ -281,6 +326,10 @@ export class PixiArrowsEngine {
     this.requestFrame();
   }
 
+  getMaxZoomScale() {
+    return this.baseCamScale * Math.max(MAX_ZOOM, 1.5 / Math.max(0.05, this.baseCamScale));
+  }
+
   zoomBy(factor) {
     if (!this.ready || !this.level) return;
     const cx = this.app.screen.width / 2;
@@ -290,11 +339,16 @@ export class PixiArrowsEngine {
     const nextScale = clamp(
       this.camScale * factor,
       this.baseCamScale * MIN_ZOOM,
-      this.baseCamScale * MAX_ZOOM
+      this.getMaxZoomScale()
+    );
+    const clamped = this.clampCamera(
+      cx - boardX * nextScale,
+      cy - boardY * nextScale,
+      nextScale
     );
     this.targetCamScale = nextScale;
-    this.targetCamX = cx - boardX * nextScale;
-    this.targetCamY = cy - boardY * nextScale;
+    this.targetCamX = clamped.x;
+    this.targetCamY = clamped.y;
     this.cameraAnimating = true;
     this.isUserTransformed =
       Math.abs(nextScale - this.baseCamScale) > 0.02 ||
@@ -305,18 +359,20 @@ export class PixiArrowsEngine {
 
   triggerHint() {
     if (!this.level || !this.interactiveEnabled) return false;
-    const clearCandidates = [];
+    let firstClear = null;
+    let alternateClear = null;
     for (let i = 0; i < this.arrows.length; i++) {
       const a = this.arrows[i];
       if (a.state === 'idle' && this.checkRayObstacle(a.data) === null) {
-        clearCandidates.push(a);
+        if (!firstClear) firstClear = a;
+        if (a.data.id !== this.hintedArrowId) {
+          alternateClear = a;
+          break;
+        }
       }
     }
-    if (clearCandidates.length === 0) return false;
-
-    const chosen =
-      clearCandidates.find((a) => a.data.id !== this.hintedArrowId) ||
-      clearCandidates[0];
+    const chosen = alternateClear || firstClear;
+    if (!chosen) return false;
 
     this.hintedArrowId = chosen.data.id;
     this.hintClock = 0;
@@ -380,6 +436,26 @@ export class PixiArrowsEngine {
       };
     }
 
+    const chunkCount = Math.ceil(level.arrows.length / STATIC_CHUNK_SIZE);
+    while (this.staticChunks.length > chunkCount) {
+      const removed = this.staticChunks.pop();
+      this.staticContainer.removeChild(removed.graphics);
+      removed.graphics.destroy();
+    }
+    for (let c = 0; c < chunkCount; c++) {
+      const startIdx = c * STATIC_CHUNK_SIZE;
+      const endIdx = Math.min(level.arrows.length, startIdx + STATIC_CHUNK_SIZE);
+      if (c < this.staticChunks.length) {
+        this.staticChunks[c].startIdx = startIdx;
+        this.staticChunks[c].endIdx = endIdx;
+        this.staticChunks[c].dirty = true;
+      } else {
+        const graphics = new Graphics();
+        this.staticContainer.addChild(graphics);
+        this.staticChunks.push({ graphics, startIdx, endIdx, dirty: true });
+      }
+    }
+
     this.fadeAlpha = this.reducedMotion ? 1 : 0.05;
     this.worldContainer.alpha = this.fadeAlpha;
     this.staticDirty = true;
@@ -393,7 +469,31 @@ export class PixiArrowsEngine {
 
   getStrokeWidth() {
     const cols = this.level ? this.level.cols : 8;
-    return cols >= 14 ? 7.6 : cols >= 10 ? 8.6 : 9.4;
+    const base =
+      cols >= 40 ? 7.2 : cols >= 14 ? 8.0 : cols >= 10 ? 8.6 : 9.2;
+    const mult =
+      this.arrowSize === 'small'
+        ? 0.78
+        : this.arrowSize === 'large'
+          ? 1.28
+          : 1.0;
+    return base * mult;
+  }
+
+  getArrowStyle() {
+    const strokeW = this.getStrokeWidth();
+    const headLen = strokeW * 1.95;
+    const headWing = strokeW * 1.15;
+    const headInset = (headLen * 0.48) / CELL_SIZE;
+    const isSquare = this.arrowCap === 'square';
+    return {
+      strokeW,
+      headLen,
+      headWing,
+      headInset,
+      cap: isSquare ? 'square' : 'round',
+      join: isSquare ? 'miter' : 'round',
+    };
   }
 
   drawGrid() {
@@ -416,90 +516,96 @@ export class PixiArrowsEngine {
       g.stroke({ width: 1, color: COLOR_GUIDE, alpha: 0.55 });
     }
 
-    for (let y = 0; y < rows; y++) {
-      for (let x = 0; x < cols; x++) {
-        g.circle(x * CELL_SIZE, y * CELL_SIZE, dotRadius);
+    if (cols * rows <= 1600) {
+      for (let y = 0; y < rows; y++) {
+        for (let x = 0; x < cols; x++) {
+          g.circle(x * CELL_SIZE, y * CELL_SIZE, dotRadius);
+        }
       }
+      g.fill({ color: COLOR_DOT, alpha: 0.9 });
     }
-    g.fill({ color: COLOR_DOT, alpha: 0.9 });
   }
 
   /**
-   * Draws ALL resting idle arrows into ONE single batched Graphics object (1 GPU draw call).
+   * Rebuilds ONLY dirty chunks of idle arrows so large boards (e.g. 100x100)
+   * only re-tessellate ~48 arrows on a tap instead of all 800+ arrows.
    */
   rebuildStaticBatch() {
-    const g = this.staticArrowsGraphics;
-    g.clear();
     this.staticDirty = false;
     if (!this.level) return;
 
-    const strokeW = this.getStrokeWidth();
-    const headLen = strokeW * 1.95;
-    const headWing = strokeW * 1.15;
-    const headInset = 0.22;
+    const { strokeW, headLen, headWing, headInset, cap, join } =
+      this.getArrowStyle();
 
-    // 1. Batch all idle arrow bodies in a single stroke pass
-    let hasStatic = false;
-    for (let i = 0; i < this.arrows.length; i++) {
-      const a = this.arrows[i];
-      if (a.state !== 'idle' || a.hitFlash > 0) {
-        continue;
-      }
-      hasStatic = true;
-      const cells = a.data.cells;
-      const dirVec = DIR_VECTORS[a.data.direction];
-      const last = cells.length - 1;
+    for (let c = 0; c < this.staticChunks.length; c++) {
+      const chunk = this.staticChunks[c];
+      if (!chunk.dirty) continue;
+      chunk.dirty = false;
 
-      g.moveTo(cells[0].x * CELL_SIZE, cells[0].y * CELL_SIZE);
-      for (let j = 1; j < last; j++) {
-        g.lineTo(cells[j].x * CELL_SIZE, cells[j].y * CELL_SIZE);
-      }
-      g.lineTo(
-        (cells[last].x - dirVec.x * headInset) * CELL_SIZE,
-        (cells[last].y - dirVec.y * headInset) * CELL_SIZE
-      );
-    }
+      const g = chunk.graphics;
+      g.clear();
 
-    if (hasStatic) {
-      g.stroke({
-        width: strokeW,
-        color: COLOR_INK,
-        cap: 'round',
-        join: 'round',
-      });
-
-      // 2. Batch all idle arrowheads in a single fill pass
-      for (let i = 0; i < this.arrows.length; i++) {
+      let hasStatic = false;
+      for (let i = chunk.startIdx; i < chunk.endIdx; i++) {
         const a = this.arrows[i];
         if (a.state !== 'idle' || a.hitFlash > 0) {
           continue;
         }
+        hasStatic = true;
         const cells = a.data.cells;
-        const head = cells[cells.length - 1];
         const dirVec = DIR_VECTORS[a.data.direction];
-        const tipX = head.x * CELL_SIZE;
-        const tipY = head.y * CELL_SIZE;
-        const perpX = -dirVec.y;
-        const perpY = dirVec.x;
+        const last = cells.length - 1;
 
-        const frontX = tipX + dirVec.x * (headLen * 0.46);
-        const frontY = tipY + dirVec.y * (headLen * 0.46);
-        const baseX = tipX - dirVec.x * (headLen * 0.54);
-        const baseY = tipY - dirVec.y * (headLen * 0.54);
-
-        g.poly(
-          [
-            frontX,
-            frontY,
-            baseX + perpX * headWing,
-            baseY + perpY * headWing,
-            baseX - perpX * headWing,
-            baseY - perpY * headWing,
-          ],
-          true
+        g.moveTo(cells[0].x * CELL_SIZE, cells[0].y * CELL_SIZE);
+        for (let j = 1; j < last; j++) {
+          g.lineTo(cells[j].x * CELL_SIZE, cells[j].y * CELL_SIZE);
+        }
+        g.lineTo(
+          (cells[last].x - dirVec.x * headInset) * CELL_SIZE,
+          (cells[last].y - dirVec.y * headInset) * CELL_SIZE
         );
       }
-      g.fill({ color: COLOR_INK });
+
+      if (hasStatic) {
+        g.stroke({
+          width: strokeW,
+          color: COLOR_INK,
+          cap,
+          join,
+        });
+
+        for (let i = chunk.startIdx; i < chunk.endIdx; i++) {
+          const a = this.arrows[i];
+          if (a.state !== 'idle' || a.hitFlash > 0) {
+            continue;
+          }
+          const cells = a.data.cells;
+          const head = cells[cells.length - 1];
+          const dirVec = DIR_VECTORS[a.data.direction];
+          const tipX = head.x * CELL_SIZE;
+          const tipY = head.y * CELL_SIZE;
+          const perpX = -dirVec.y;
+          const perpY = dirVec.x;
+
+          const frontX = tipX + dirVec.x * (headLen * 0.46);
+          const frontY = tipY + dirVec.y * (headLen * 0.46);
+          const baseX = tipX - dirVec.x * (headLen * 0.54);
+          const baseY = tipY - dirVec.y * (headLen * 0.54);
+
+          g.poly(
+            [
+              frontX,
+              frontY,
+              baseX + perpX * headWing,
+              baseY + perpY * headWing,
+              baseX - perpX * headWing,
+              baseY - perpY * headWing,
+            ],
+            true
+          );
+        }
+        g.fill({ color: COLOR_INK });
+      }
     }
   }
 
@@ -511,10 +617,8 @@ export class PixiArrowsEngine {
     g.clear();
     if (!this.level) return;
 
-    const strokeW = this.getStrokeWidth();
-    const headLen = strokeW * 1.95;
-    const headWing = strokeW * 1.15;
-    const headInset = 0.22;
+    const { strokeW, headLen, headWing, headInset, cap, join } =
+      this.getArrowStyle();
 
     const drawList = [];
     if (this.hintedArrowId !== null) {
@@ -592,8 +696,8 @@ export class PixiArrowsEngine {
           width: strokeW,
           color,
           alpha,
-          cap: 'round',
-          join: 'round',
+          cap,
+          join,
         });
       }
 
@@ -672,7 +776,7 @@ export class PixiArrowsEngine {
     const boardW = Math.max(1, cols - 0.1) * CELL_SIZE;
     const boardH = Math.max(1, rows - 0.1) * CELL_SIZE;
 
-    const fitScale = Math.min(availW / boardW, availH / boardH, 2.35);
+    const fitScale = Math.min(availW / boardW, availH / boardH, 3.6);
     const centerX = ((cols - 1) * CELL_SIZE) / 2;
     const centerY = ((rows - 1) * CELL_SIZE) / 2;
 
@@ -696,6 +800,39 @@ export class PixiArrowsEngine {
     } else {
       this.cameraAnimating = true;
     }
+  }
+
+  /**
+   * Keeps a meaningful portion of the board inside the viewport so panning
+   * or zooming can never push the puzzle off-screen indefinitely.
+   */
+  clampCamera(x, y, scale) {
+    if (!this.level || !this.ready) return { x, y };
+    const sw = this.app.screen.width;
+    const sh = this.app.screen.height;
+    if (sw <= 0 || sh <= 0) return { x, y };
+
+    const { cols, rows } = this.level;
+    const boardMinX = -0.5 * CELL_SIZE;
+    const boardMaxX = (cols - 0.5) * CELL_SIZE;
+    const boardMinY = -0.5 * CELL_SIZE;
+    const boardMaxY = (rows - 0.5) * CELL_SIZE;
+
+    const boardW = (boardMaxX - boardMinX) * scale;
+    const boardH = (boardMaxY - boardMinY) * scale;
+
+    const minVisibleX = Math.min(sw * 0.35, boardW * 0.45, 140);
+    const minVisibleY = Math.min(sh * 0.25, boardH * 0.45, 140);
+
+    const minX = minVisibleX - boardMaxX * scale;
+    const maxX = sw - minVisibleX - boardMinX * scale;
+    const minY = minVisibleY - boardMaxY * scale;
+    const maxY = sh - minVisibleY - boardMinY * scale;
+
+    return {
+      x: minX <= maxX ? clamp(x, minX, maxX) : (minX + maxX) / 2,
+      y: minY <= maxY ? clamp(y, minY, maxY) : (minY + maxY) / 2,
+    };
   }
 
   applyCameraTransform() {
@@ -822,7 +959,7 @@ export class PixiArrowsEngine {
       runtime.escapeDist = 0;
       runtime.escapeVelocity = 16;
       this.activeSet.add(runtime.data.id);
-      this.staticDirty = true;
+      this.markArrowChunkDirty(runtime.data.id);
 
       const head = runtime.data.cells[runtime.data.cells.length - 1];
       const vec = DIR_VECTORS[runtime.data.direction];
@@ -884,12 +1021,13 @@ export class PixiArrowsEngine {
       runtime.bumpDuration = 0.28;
       runtime.bumpPeakDist = Math.max(0.22, Math.min(obstacle.dist - 0.34, 2.0));
       this.activeSet.add(runtime.data.id);
-      this.staticDirty = true;
+      this.markArrowChunkDirty(runtime.data.id);
 
       const blocker = this.arrows[obstacle.blockerId];
       if (blocker && blocker.state === 'idle') {
         blocker.hitFlash = 1;
         this.activeSet.add(blocker.data.id);
+        this.markArrowChunkDirty(blocker.data.id);
       }
 
       const vec = DIR_VECTORS[runtime.data.direction];
@@ -1017,7 +1155,7 @@ export class PixiArrowsEngine {
             a.state = 'idle';
             a.bumpTime = 0;
             this.activeSet.delete(id);
-            this.staticDirty = true;
+            this.markArrowChunkDirty(id);
           } else {
             keepRunning = true;
           }
@@ -1025,7 +1163,7 @@ export class PixiArrowsEngine {
           a.hitFlash = Math.max(0, a.hitFlash - dt * 4.0);
           if (a.hitFlash === 0) {
             this.activeSet.delete(id);
-            this.staticDirty = true;
+            this.markArrowChunkDirty(id);
           } else {
             keepRunning = true;
           }
@@ -1142,15 +1280,20 @@ export class PixiArrowsEngine {
           const nextScale = clamp(
             this.pinchStartScale * factor,
             this.baseCamScale * MIN_ZOOM,
-            this.baseCamScale * MAX_ZOOM
+            this.getMaxZoomScale()
           );
           const rect = this.app.canvas.getBoundingClientRect();
           const midX = (pts[0].x + pts[1].x) / 2 - rect.left;
           const midY = (pts[0].y + pts[1].y) / 2 - rect.top;
 
+          const clamped = this.clampCamera(
+            midX - this.pinchMidBoard.x * nextScale,
+            midY - this.pinchMidBoard.y * nextScale,
+            nextScale
+          );
           this.camScale = nextScale;
-          this.camX = midX - this.pinchMidBoard.x * nextScale;
-          this.camY = midY - this.pinchMidBoard.y * nextScale;
+          this.camX = clamped.x;
+          this.camY = clamped.y;
           this.targetCamScale = this.camScale;
           this.targetCamX = this.camX;
           this.targetCamY = this.camY;
@@ -1174,8 +1317,14 @@ export class PixiArrowsEngine {
           this.setHoveredArrow(null);
         }
         if (this.isDragging) {
-          this.camX = this.dragStart.camX + dx;
-          this.camY = this.dragStart.camY + dy;
+          const rawX = this.dragStart.camX + dx;
+          const rawY = this.dragStart.camY + dy;
+          const clamped = this.clampCamera(rawX, rawY, this.camScale);
+          if (rawX !== clamped.x) this.dragStart.x += rawX - clamped.x;
+          if (rawY !== clamped.y) this.dragStart.y += rawY - clamped.y;
+
+          this.camX = clamped.x;
+          this.camY = clamped.y;
           this.targetCamX = this.camX;
           this.targetCamY = this.camY;
           this.cameraAnimating = false;
@@ -1251,12 +1400,17 @@ export class PixiArrowsEngine {
     const nextScale = clamp(
       this.camScale * zoomFactor,
       this.baseCamScale * MIN_ZOOM,
-      this.baseCamScale * MAX_ZOOM
+      this.getMaxZoomScale()
     );
 
+    const clamped = this.clampCamera(
+      sx - boardX * nextScale,
+      sy - boardY * nextScale,
+      nextScale
+    );
     this.camScale = nextScale;
-    this.camX = sx - boardX * nextScale;
-    this.camY = sy - boardY * nextScale;
+    this.camX = clamped.x;
+    this.camY = clamped.y;
     this.targetCamScale = this.camScale;
     this.targetCamX = this.camX;
     this.targetCamY = this.camY;
