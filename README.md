@@ -107,3 +107,10 @@ npm run build  # build production bundle into dist/
 ## License
 
 Licensed under the [GNU General Public License v3.0](LICENSE).
+
+<details>
+<summary><sub>Credits</sub></summary>
+
+- <sub>Code: AI-generated with Gemini 4 Neon and Hydrogen in Antigravity.</sub>
+
+</details>
