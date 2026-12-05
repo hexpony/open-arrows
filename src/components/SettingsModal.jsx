@@ -1,4 +1,4 @@
-import { X } from 'lucide-react';
+import { ExternalLink, X } from 'lucide-react';
 
 function AudioRow({
   label,
@@ -239,7 +239,30 @@ export function SettingsModal({
           />
         </div>
 
-        <p className="mt-3 pt-2.5 border-t border-[#F1F5F9] text-center text-[10px] font-medium text-[#94A3B8]">
+        {/* Project links and license */}
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[#F1F5F9] pt-2.5 text-[12.5px]">
+          <a
+            href="https://github.com/hexpony/open-arrows"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex min-h-[36px] items-center gap-1.5 font-semibold text-[#111827] underline-offset-4 hover:text-[#3B5BDB] hover:underline"
+          >
+            <ExternalLink size={14} aria-hidden="true" />
+            GitHub Repository
+          </a>
+          <a
+            href="https://github.com/hexpony/open-arrows/blob/main/PRIVACY-POLICY.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex min-h-[36px] items-center gap-1.5 font-semibold text-[#111827] underline-offset-4 hover:text-[#3B5BDB] hover:underline"
+          >
+            <ExternalLink size={14} aria-hidden="true" />
+            Privacy Policy
+          </a>
+          <span className="text-[11px] font-medium text-[#94A3B8]">Open source · GPLv3</span>
+        </div>
+
+        <p className="mt-2 pt-2 border-t border-[#F1F5F9] text-center text-[10px] font-medium text-[#94A3B8]">
           Music: &ldquo;Good Morning&rdquo; by Cakeflaps (CC0)
         </p>
       </div>
