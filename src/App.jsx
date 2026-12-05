@@ -122,6 +122,7 @@ export default function App() {
   const [arrowSize, setArrowSize] = useState(initialPrefs.arrowSize);
 
   const [phase, setPhase] = useState('home');
+  const [splashState, setSplashState] = useState('visible');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
 
@@ -157,6 +158,19 @@ export default function App() {
   maxHeartsRef.current = maxHearts;
   phaseRef.current = phase;
   heartsRef.current = hearts;
+
+  useEffect(() => {
+    if (initialPrefs.reducedMotion) {
+      const doneTimer = window.setTimeout(() => setSplashState('done'), 600);
+      return () => window.clearTimeout(doneTimer);
+    }
+    const fadeTimer = window.setTimeout(() => setSplashState('fading'), 1100);
+    const doneTimer = window.setTimeout(() => setSplashState('done'), 1450);
+    return () => {
+      window.clearTimeout(fadeTimer);
+      window.clearTimeout(doneTimer);
+    };
+  }, [initialPrefs.reducedMotion]);
 
   useEffect(() => {
     try {
@@ -575,6 +589,21 @@ export default function App() {
         onChangeArrowCap={setArrowCap}
         onChangeArrowSize={setArrowSize}
       />
+
+      {splashState !== 'done' && (
+        <div
+          onClick={() => setSplashState('done')}
+          className={`fixed inset-0 z-[60] flex items-center justify-center bg-[#F0F6FC] select-none cursor-pointer transition-opacity duration-300 ${
+            splashState === 'fading' ? 'opacity-0 pointer-events-none' : 'opacity-100'
+          }`}
+        >
+          <img
+            src="/hexpony-wordmark.svg"
+            alt="hexpony"
+            className="w-56 sm:w-72 h-auto"
+          />
+        </div>
+      )}
     </main>
   );
 }

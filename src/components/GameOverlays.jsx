@@ -158,17 +158,11 @@ export function GameOverlays({
         {/* Centered Play -> Difficulty -> Hearts */}
         <div className="flex-1 flex flex-col items-center justify-center px-6 pb-10">
           <div className="flex items-center gap-3 text-[#1E293B]">
-            <div className="game-gloss w-11 h-11 rounded-2xl bg-gradient-to-b from-[#5B7BFF] to-[#3B5BDB] border-2 border-[#8BA3FF] border-b-[4px] border-b-[#243EA8] shadow-[0_6px_14px_rgba(59,91,219,0.28)] flex items-center justify-center">
-              <svg
-                width="20"
-                height="20"
-                viewBox="0 0 24 24"
-                fill="none"
-                aria-hidden="true"
-              >
-                <path d="M12 3L21 19H3L12 3Z" fill="#FFFFFF" />
-              </svg>
-            </div>
+            <img
+              src="/open-arrows.png"
+              alt="Open Arrows"
+              className="w-12 h-12 rounded-2xl border-2 border-[#CBD5E1] border-b-[4px] border-b-[#94A3B8] bg-white object-contain shadow-[0_6px_14px_rgba(15,23,42,0.12)]"
+            />
             <h1 className="text-[34px] font-bold tracking-tight text-[#1E293B] drop-shadow-[0_2px_0_rgba(255,255,255,0.9)]">
               Open Arrows
             </h1>
