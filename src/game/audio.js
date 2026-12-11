@@ -1,32 +1,59 @@
 // File-backed audio player for Open Arrows (OGG BGM + pre-rendered WAV SFX)
+import { publicAssetUrl } from './assets.js';
 
-const BGM_URL = '/audio/bgm-good-morning.ogg';
+const BGM_URL = publicAssetUrl('audio/bgm-good-morning.ogg');
 const DEFAULT_BGM_VOLUME = 0.25;
 const DEFAULT_SFX_VOLUME = 0.75;
+const MAX_SFX_LOAD_ATTEMPTS = 3;
+const SFX_RETRY_DELAY_MS = 2000;
+const SFX_LOAD_TIMEOUT_MS = 10000;
 
+/** @param {number} v */
 function toPerceptualGain(v) {
   const clamped = Math.max(0, Math.min(1, Number(v) || 0));
   return clamped * clamped;
 }
 
 const SFX_URLS = {
-  escape: '/audio/escape.wav',
-  collision: '/audio/collision.wav',
-  hint: '/audio/hint.wav',
-  win: '/audio/win.wav',
-  lose: '/audio/lose.wav',
-  uiTap: '/audio/ui-tap.wav',
+  escape: publicAssetUrl('audio/escape.wav'),
+  collision: publicAssetUrl('audio/collision.wav'),
+  hint: publicAssetUrl('audio/hint.wav'),
+  win: publicAssetUrl('audio/win.wav'),
+  lose: publicAssetUrl('audio/lose.wav'),
+  uiTap: publicAssetUrl('audio/ui-tap.wav'),
 };
 
 const ESCAPE_PITCH_STEPS = [1.0, 1.06, 1.12, 1.19, 1.26, 1.33, 1.41, 1.5];
 
-class GameAudioEngine {
-  constructor() {
-    this.ctx = null;
-    this.sfxGain = null;
-    this.buffers = new Map();
-    this.loadingPromise = null;
+/**
+ * @returns {(Window & typeof globalThis & {
+ *   webkitAudioContext?: typeof AudioContext,
+ *   __openArrowsBgmAudio?: HTMLAudioElement | null
+ * }) | null}
+ */
+function getAudioWindow() {
+  return typeof window === 'undefined' ? null : window;
+}
 
+export class GameAudioEngine {
+  constructor({ now = () => Date.now() } = {}) {
+    this.now = now;
+    /** @type {AudioContext | null} */
+    this.ctx = null;
+    /** @type {GainNode | null} */
+    this.sfxGain = null;
+    /** @type {Map<string, AudioBuffer>} */
+    this.buffers = new Map();
+    /** @type {Promise<void[]> | null} */
+    this.loadingPromise = null;
+    /** @type {Map<string, number>} */
+    this.sfxLoadAttempts = new Map();
+    this.sfxRetryAt = 0;
+    /** @type {AbortController | null} */
+    this.sfxLoadController = null;
+    this.disposed = false;
+
+    /** @type {HTMLAudioElement | null} */
     this.bgmAudio = null;
     this.bgmEnabled = true;
     this.sfxEnabled = true;
@@ -40,33 +67,35 @@ class GameAudioEngine {
   }
 
   ensureBgmElement() {
-    if (typeof window === 'undefined') return null;
+    const audioWindow = getAudioWindow();
+    if (this.disposed || !audioWindow) return null;
     if (this.bgmAudio) return this.bgmAudio;
 
     // Clean up any orphaned BGM element from an earlier HMR evaluation
-    if (window.__openArrowsBgmAudio) {
+    if (audioWindow.__openArrowsBgmAudio) {
       try {
-        window.__openArrowsBgmAudio.pause();
-        window.__openArrowsBgmAudio.src = '';
+        audioWindow.__openArrowsBgmAudio.pause();
+        audioWindow.__openArrowsBgmAudio.src = '';
       } catch {
         // Ignore cleanup errors
       }
     }
 
-    const audio = new window.Audio(BGM_URL);
+    const audio = new audioWindow.Audio(BGM_URL);
     audio.loop = true;
     audio.preload = 'auto';
     audio.volume = toPerceptualGain(this.bgmVolume);
-    window.__openArrowsBgmAudio = audio;
+    audioWindow.__openArrowsBgmAudio = audio;
     this.bgmAudio = audio;
     return audio;
   }
 
   ensureSfxContext() {
-    if (typeof window === 'undefined') return null;
+    const audioWindow = getAudioWindow();
+    if (this.disposed || !audioWindow) return null;
     if (this.ctx) return this.ctx;
 
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const AudioCtx = audioWindow.AudioContext || audioWindow.webkitAudioContext;
     if (!AudioCtx) return null;
 
     const ctx = new AudioCtx();
@@ -80,23 +109,49 @@ class GameAudioEngine {
   }
 
   preloadSfx() {
-    if (this.loadingPromise || typeof window === 'undefined') return;
+    if (this.disposed || typeof window === 'undefined') return null;
+    if (this.loadingPromise) return this.loadingPromise;
+    if (this.now() < this.sfxRetryAt) return null;
+
+    // Successful buffers are cached. Only retry failures, with a cooldown and
+    // a finite request budget so repeated taps cannot flood the asset host.
+    const pending = Object.entries(SFX_URLS).filter(
+      ([key]) => !this.buffers.has(key) &&
+        (this.sfxLoadAttempts.get(key) ?? 0) < MAX_SFX_LOAD_ATTEMPTS
+    );
+    if (pending.length === 0) return null;
+
     const ctx = this.ensureSfxContext();
-    if (!ctx) return;
+    if (!ctx) return null;
+    const controller = new AbortController();
+    this.sfxLoadController = controller;
+    const timeout = setTimeout(() => controller.abort(), SFX_LOAD_TIMEOUT_MS);
 
     this.loadingPromise = Promise.all(
-      Object.entries(SFX_URLS).map(async ([key, url]) => {
+      pending.map(async ([key, url]) => {
+        const attempts = (this.sfxLoadAttempts.get(key) ?? 0) + 1;
+        this.sfxLoadAttempts.set(key, attempts);
         try {
-          const res = await fetch(url);
-          if (!res.ok) return;
+          const res = await fetch(url, { signal: controller.signal });
+          if (!res.ok) throw new Error(`Audio request failed: ${res.status}`);
           const arr = await res.arrayBuffer();
           const decoded = await ctx.decodeAudioData(arr);
-          this.buffers.set(key, decoded);
+          if (!this.disposed && this.ctx === ctx) this.buffers.set(key, decoded);
         } catch {
-          // Ignore individual fetch/decode failures
+          this.sfxRetryAt = Math.max(
+            this.sfxRetryAt,
+            this.now() + SFX_RETRY_DELAY_MS * 2 ** (attempts - 1)
+          );
         }
       })
-    );
+    ).finally(() => {
+      clearTimeout(timeout);
+      if (this.sfxLoadController === controller) {
+        this.loadingPromise = null;
+        this.sfxLoadController = null;
+      }
+    });
+    return this.loadingPromise;
   }
 
   syncBgmPlayback() {
@@ -128,11 +183,13 @@ class GameAudioEngine {
     this.syncBgmPlayback();
   }
 
+  /** @param {boolean} enabled */
   setBgmEnabled(enabled) {
     this.bgmEnabled = Boolean(enabled);
     this.syncBgmPlayback();
   }
 
+  /** @param {number} volume */
   setBgmVolume(volume) {
     const clamped = Math.max(0, Math.min(1, Number(volume) || 0));
     this.bgmVolume = clamped;
@@ -142,8 +199,16 @@ class GameAudioEngine {
     this.syncBgmPlayback();
   }
 
+  /** @param {boolean} enabled */
   setSfxEnabled(enabled) {
+    const wasEnabled = this.sfxEnabled;
     this.sfxEnabled = Boolean(enabled);
+    if (this.sfxEnabled && !wasEnabled && !this.loadingPromise) {
+      // Toggling sound back on explicitly starts a fresh retry budget.
+      this.sfxLoadAttempts.clear();
+      this.sfxRetryAt = 0;
+      if (this.unlocked) this.preloadSfx();
+    }
     if (this.sfxGain && this.ctx) {
       const now = this.ctx.currentTime;
       this.sfxGain.gain.cancelScheduledValues(now);
@@ -155,6 +220,7 @@ class GameAudioEngine {
     }
   }
 
+  /** @param {number} volume */
   setSfxVolume(volume) {
     const clamped = Math.max(0, Math.min(1, Number(volume) || 0));
     this.sfxVolume = clamped;
@@ -165,6 +231,7 @@ class GameAudioEngine {
     }
   }
 
+  /** @param {boolean} hidden */
   setHidden(hidden) {
     this.hidden = Boolean(hidden);
     this.syncBgmPlayback();
@@ -176,6 +243,7 @@ class GameAudioEngine {
     }
   }
 
+  /** @param {keyof typeof SFX_URLS} key */
   playBuffer(key, { playbackRate = 1.0, volume = 1.0 } = {}) {
     if (!this.sfxEnabled) return;
     this.unlock();
@@ -249,6 +317,10 @@ class GameAudioEngine {
   }
 
   dispose() {
+    this.disposed = true;
+    this.sfxLoadController?.abort();
+    this.sfxLoadController = null;
+    this.loadingPromise = null;
     if (this.bgmAudio) {
       try {
         this.bgmAudio.pause();
@@ -256,8 +328,9 @@ class GameAudioEngine {
       } catch {
         // Ignore disposal errors
       }
-      if (typeof window !== 'undefined' && window.__openArrowsBgmAudio === this.bgmAudio) {
-        window.__openArrowsBgmAudio = null;
+      const audioWindow = getAudioWindow();
+      if (audioWindow?.__openArrowsBgmAudio === this.bgmAudio) {
+        audioWindow.__openArrowsBgmAudio = null;
       }
       this.bgmAudio = null;
     }

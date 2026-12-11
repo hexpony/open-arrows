@@ -1,4 +1,10 @@
 @import "tailwindcss";
+@import "@fontsource/fredoka/500.css";
+@import "@fontsource/fredoka/600.css";
+@import "@fontsource/fredoka/700.css";
+@import "@fontsource/jetbrains-mono/500.css";
+@import "@fontsource/jetbrains-mono/600.css";
+@import "@fontsource/jetbrains-mono/700.css";
 
 @theme {
   --font-sans: "Fredoka", ui-sans-serif, system-ui, -apple-system, sans-serif;
@@ -17,7 +23,6 @@
     color: #111827;
     overflow: hidden;
     overscroll-behavior: none;
-    touch-action: none;
     -webkit-tap-highlight-color: transparent;
     font-family: var(--font-sans);
   }
@@ -55,6 +60,20 @@
   .animate-game-pop {
     animation: none;
   }
+}
+
+[data-reduced-motion="true"] .animate-heart-shake,
+[data-reduced-motion="true"] .animate-game-pop {
+  animation: none;
+}
+
+[data-reduced-motion="true"] *,
+[data-reduced-motion="true"] *::before,
+[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }
 
 .game-gloss {
