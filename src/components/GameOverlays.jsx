@@ -9,6 +9,7 @@ import {
   Trophy,
 } from 'lucide-react';
 import { DIFFICULTY_TIERS, getDifficultyTier } from '../game/levelGenerator.js';
+import { publicAssetUrl } from '../game/assets.js';
 
 const MAX_HEART_STEPS = 9; // 1..8 hearts, 9 = Unlimited (0)
 
@@ -79,6 +80,9 @@ export function GameOverlays({
   elapsedSeconds,
   lastStats,
   onPlay,
+  onResume,
+  hasSavedRun = false,
+  saveWarning = false,
   onSelectDifficulty,
   onToggleCustomMode,
   onChangeCustomSize,
@@ -138,7 +142,7 @@ export function GameOverlays({
   // Game-board Home screen: Settings at top-right, zero footer, Play -> Difficulty -> Hearts
   if (phase === 'home') {
     return (
-      <div className="home-board-bg fixed inset-0 z-40 flex flex-col select-none">
+      <div className="home-board-bg fixed inset-0 z-40 flex flex-col select-none overflow-y-auto overscroll-contain">
         {/* Top-right Settings button */}
         <div
           className="mx-auto w-full max-w-5xl px-3 sm:px-5 pt-2.5 flex items-center justify-end"
@@ -159,7 +163,7 @@ export function GameOverlays({
         <div className="flex-1 flex flex-col items-center justify-center px-6 pb-10">
           <div className="flex items-center gap-3 text-[#1E293B]">
             <img
-              src="/open-arrows.png"
+              src={publicAssetUrl('open-arrows.png')}
               alt="Open Arrows"
               className="w-12 h-12 rounded-2xl border-2 border-[#CBD5E1] border-b-[4px] border-b-[#94A3B8] bg-white object-contain shadow-[0_6px_14px_rgba(15,23,42,0.12)]"
             />
@@ -174,6 +178,21 @@ export function GameOverlays({
               : `${currentTier.label} · ${currentTier.cols}×${currentTier.rows}`}
           </span>
 
+          {hasSavedRun && (
+            <button
+              type="button"
+              onClick={onResume}
+              className="game-gloss mt-5 w-64 min-h-[48px] rounded-2xl bg-white border-2 border-[#B8C7FF] border-b-[4px] border-b-[#7C96F8] text-[#3B5BDB] text-sm font-bold tracking-wide cursor-pointer"
+            >
+              CONTINUE
+            </button>
+          )}
+          {saveWarning && (
+            <p role="status" className="mt-2 max-w-xs text-center text-xs text-[#B45309]">
+              Your browser could not save this puzzle. Keep this page open to continue.
+            </p>
+          )}
+
           {/* 1. Play */}
           <button
             type="button"
@@ -181,7 +200,7 @@ export function GameOverlays({
             className="game-gloss mt-7 w-64 min-h-[56px] rounded-2xl bg-gradient-to-b from-[#5B7BFF] to-[#3B5BDB] hover:from-[#6A87FF] hover:to-[#4464E8] border-2 border-[#8BA3FF] border-b-[6px] border-b-[#243EA8] text-white text-lg font-bold tracking-wide shadow-[0_10px_22px_rgba(59,91,219,0.32)] active:border-b-2 active:translate-y-[4px] transition-all cursor-pointer flex items-center justify-center gap-2.5"
           >
             <Play size={20} fill="currentColor" strokeWidth={2} />
-            <span>PLAY</span>
+            <span>{hasSavedRun ? 'NEW PUZZLE' : 'PLAY'}</span>
           </button>
 
           {/* Preset vs Custom Mode Switch */}

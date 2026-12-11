@@ -23,6 +23,24 @@ function clamp(v, min, max) {
   return v < min ? min : v > max ? max : v;
 }
 
+function normalizeProgress(level, progress) {
+  const validIds = new Set(level.arrows.map((arrow) => arrow.id));
+  const removedArrowIds = Array.isArray(progress?.removedArrowIds)
+    ? [...new Set(progress.removedArrowIds.filter((id) => Number.isInteger(id) && validIds.has(id)))]
+    : [];
+  const mistakes = Number.isSafeInteger(progress?.mistakes) && progress.mistakes >= 0
+    ? progress.mistakes
+    : 0;
+  const savedMoves = Number.isSafeInteger(progress?.moves) && progress.moves >= 0
+    ? progress.moves
+    : 0;
+  return {
+    removedArrowIds,
+    moves: Math.max(savedMoves, mistakes + removedArrowIds.length),
+    mistakes,
+  };
+}
+
 function blendHex(a, b, t) {
   const ar = (a >> 16) & 0xff;
   const ag = (a >> 8) & 0xff;
@@ -85,10 +103,10 @@ function distToSegment(px, py, ax, ay, bx, by) {
 }
 
 /**
- * High-performance 2-batch PixiJS v8 engine with demand-driven rendering.
- * - All idle arrows share ONE single Graphics batch (1 draw call).
+ * PixiJS v8 engine with demand-driven rendering.
+ * - Idle arrows share Graphics chunks, rebuilt only when their membership changes.
  * - Only actively animating / hovered / hinted arrows draw on the dynamic layer.
- * - Demand-driven requestAnimationFrame renders at 60-144fps during motion and 0% GPU/CPU when idle.
+ * - The requestAnimationFrame loop sleeps when no animation or redraw is needed.
  */
 export class PixiArrowsEngine {
   constructor(host, callbacks) {
@@ -105,6 +123,7 @@ export class PixiArrowsEngine {
     this.fxGraphics = new Graphics();
 
     this.level = null;
+    this.pendingProgress = null;
     this.arrows = [];
     this.activeSet = new Set();
     this.occupancy = new Int32Array(0);
@@ -220,7 +239,7 @@ export class PixiArrowsEngine {
     this.ready = true;
 
     if (this.level) {
-      this.buildLevelScene(this.level);
+      this.buildLevelScene(this.level, this.pendingProgress);
     } else {
       this.renderOnce();
     }
@@ -259,7 +278,33 @@ export class PixiArrowsEngine {
   }
 
   setReducedMotion(enabled) {
-    this.reducedMotion = Boolean(enabled);
+    const next = Boolean(enabled);
+    if (this.reducedMotion === next) return;
+    this.reducedMotion = next;
+    if (next) {
+      this.fadeAlpha = 1;
+      this.worldContainer.alpha = 1;
+      this.shakeTime = 0;
+      this.rings = [];
+      this.fxGraphics.clear();
+      this.fxGraphics.visible = false;
+      this.hintClock = 0;
+      if (this.cameraAnimating) {
+        this.camX = this.targetCamX;
+        this.camY = this.targetCamY;
+        this.camScale = this.targetCamScale;
+        this.cameraAnimating = false;
+      }
+      for (const id of this.activeSet) {
+        const arrow = this.arrows[id];
+        if (arrow?.state === 'escaping') {
+          arrow.state = 'removed';
+          this.activeSet.delete(id);
+        }
+      }
+      if (this.ready) this.applyCameraTransform();
+    }
+    this.requestFrame();
   }
 
   setShowGrid(show) {
@@ -312,10 +357,28 @@ export class PixiArrowsEngine {
     }
   }
 
-  loadLevel(level) {
+  loadLevel(level, progress = null) {
     this.level = level;
+    this.pendingProgress = normalizeProgress(level, progress);
     if (!this.ready) return;
-    this.buildLevelScene(level);
+    this.buildLevelScene(level, this.pendingProgress);
+  }
+
+  getProgress() {
+    if (this.pendingProgress) {
+      return {
+        ...this.pendingProgress,
+        removedArrowIds: [...this.pendingProgress.removedArrowIds],
+      };
+    }
+    return {
+      // Escaping arrows have already left the logical board, even mid-animation.
+      removedArrowIds: this.arrows
+        .filter((arrow) => arrow.state === 'escaping' || arrow.state === 'removed')
+        .map((arrow) => arrow.data.id),
+      moves: this.moves,
+      mistakes: this.mistakes,
+    };
   }
 
   resetCamera(animate = true) {
@@ -327,7 +390,7 @@ export class PixiArrowsEngine {
   }
 
   getMaxZoomScale() {
-    return this.baseCamScale * Math.max(MAX_ZOOM, 1.5 / Math.max(0.05, this.baseCamScale));
+    return Math.max(this.baseCamScale * MAX_ZOOM, 1.5);
   }
 
   zoomBy(factor) {
@@ -349,7 +412,13 @@ export class PixiArrowsEngine {
     this.targetCamScale = nextScale;
     this.targetCamX = clamped.x;
     this.targetCamY = clamped.y;
-    this.cameraAnimating = true;
+    this.cameraAnimating = !this.reducedMotion;
+    if (this.reducedMotion) {
+      this.camScale = this.targetCamScale;
+      this.camX = this.targetCamX;
+      this.camY = this.targetCamY;
+      this.applyCameraTransform();
+    }
     this.isUserTransformed =
       Math.abs(nextScale - this.baseCamScale) > 0.02 ||
       Math.hypot(this.targetCamX - this.baseCamX, this.targetCamY - this.baseCamY) > 6;
@@ -394,13 +463,17 @@ export class PixiArrowsEngine {
     }
   }
 
-  buildLevelScene(level) {
+  buildLevelScene(level, progress = null) {
     if (this.winTimerId !== null) {
       window.clearTimeout(this.winTimerId);
       this.winTimerId = null;
     }
 
     this.rings = [];
+    this.shakeTime = 0;
+    this.activePointers.clear();
+    this.dragStart = null;
+    this.isDragging = false;
     this.activeSet.clear();
     this.fxGraphics.clear();
     this.hintGraphics.clear();
@@ -410,22 +483,28 @@ export class PixiArrowsEngine {
     this.hoveredArrowId = null;
     this.hintedArrowId = null;
     this.hintClock = 0;
-    this.remainingArrows = level.arrows.length;
-    this.moves = 0;
-    this.mistakes = 0;
-    this.levelCompletedEmitted = false;
+    const restored = normalizeProgress(level, progress);
+    const removedIds = new Set(restored.removedArrowIds);
+    this.pendingProgress = null;
+    this.remainingArrows = level.arrows.length - removedIds.size;
+    this.moves = restored.moves;
+    this.mistakes = restored.mistakes;
+    this.levelCompletedEmitted = this.remainingArrows === 0;
     this.isUserTransformed = false;
 
     this.arrows = new Array(level.arrows.length);
     for (let i = 0; i < level.arrows.length; i++) {
       const arrow = level.arrows[i];
-      for (let j = 0; j < arrow.cells.length; j++) {
-        const c = arrow.cells[j];
-        this.occupancy[c.y * level.cols + c.x] = arrow.id;
+      const removed = removedIds.has(arrow.id);
+      if (!removed) {
+        for (let j = 0; j < arrow.cells.length; j++) {
+          const c = arrow.cells[j];
+          this.occupancy[c.y * level.cols + c.x] = arrow.id;
+        }
       }
       this.arrows[i] = {
         data: arrow,
-        state: 'idle',
+        state: removed ? 'removed' : 'idle',
         escapeDist: 0,
         escapeVelocity: 0,
         escapeMaxDist: 0,
@@ -480,6 +559,9 @@ export class PixiArrowsEngine {
     return base * mult;
   }
 
+  /**
+   * @returns {{ strokeW: number, headLen: number, headWing: number, headInset: number, cap: import('pixi.js').LineCap, join: import('pixi.js').LineJoin }}
+   */
   getArrowStyle() {
     const strokeW = this.getStrokeWidth();
     const headLen = strokeW * 1.95;
@@ -667,8 +749,9 @@ export class PixiArrowsEngine {
         }
       } else if (a.state === 'bumping') {
         const u = clamp(a.bumpTime / a.bumpDuration, 0, 1);
-        const shift =
-          u < 0.32
+        const shift = this.reducedMotion
+          ? 0
+          : u < 0.32
             ? Math.sin((u / 0.32) * (Math.PI / 2)) * a.bumpPeakDist
             : Math.cos(((u - 0.32) / 0.68) * (Math.PI / 2)) * a.bumpPeakDist;
         startS = shift;
@@ -739,7 +822,7 @@ export class PixiArrowsEngine {
 
     const head = target.data.cells[target.data.cells.length - 1];
     const vec = DIR_VECTORS[target.data.direction];
-    const phase = (this.hintClock * 2.6) % 1;
+    const phase = this.reducedMotion ? 0 : (this.hintClock * 2.6) % 1;
     const maxSteps =
       vec.x > 0
         ? this.level.cols - head.x + 0.5
@@ -791,7 +874,7 @@ export class PixiArrowsEngine {
     this.targetCamX = targetX;
     this.targetCamY = targetY;
 
-    if (!animate) {
+    if (!animate || this.reducedMotion) {
       this.camScale = fitScale;
       this.camX = targetX;
       this.camY = targetY;
@@ -955,10 +1038,12 @@ export class PixiArrowsEngine {
     const obstacle = this.checkRayObstacle(runtime.data);
 
     if (obstacle === null) {
-      runtime.state = 'escaping';
+      runtime.state = this.reducedMotion ? 'removed' : 'escaping';
       runtime.escapeDist = 0;
       runtime.escapeVelocity = 16;
-      this.activeSet.add(runtime.data.id);
+      runtime.hitFlash = 0;
+      if (this.reducedMotion) this.activeSet.delete(runtime.data.id);
+      else this.activeSet.add(runtime.data.id);
       this.markArrowChunkDirty(runtime.data.id);
 
       const head = runtime.data.cells[runtime.data.cells.length - 1];
@@ -1013,7 +1098,7 @@ export class PixiArrowsEngine {
               mistakes: this.mistakes,
             });
           }
-        }, 240);
+        }, this.reducedMotion ? 0 : 240);
       }
     } else {
       runtime.state = 'bumping';
@@ -1030,16 +1115,17 @@ export class PixiArrowsEngine {
         this.markArrowChunkDirty(blocker.data.id);
       }
 
-      const vec = DIR_VECTORS[runtime.data.direction];
-      this.rings.push({
-        x: (obstacle.hitCell.x - vec.x * 0.42) * CELL_SIZE,
-        y: (obstacle.hitCell.y - vec.y * 0.42) * CELL_SIZE,
-        life: 0,
-        maxLife: 0.22,
-      });
-
-      this.shakeTime = 0.18;
-      this.shakeIntensity = 4.2;
+      if (!this.reducedMotion) {
+        const vec = DIR_VECTORS[runtime.data.direction];
+        this.rings.push({
+          x: (obstacle.hitCell.x - vec.x * 0.42) * CELL_SIZE,
+          y: (obstacle.hitCell.y - vec.y * 0.42) * CELL_SIZE,
+          life: 0,
+          maxLife: 0.22,
+        });
+        this.shakeTime = 0.18;
+        this.shakeIntensity = 4.2;
+      }
       this.mistakes++;
 
       this.vibrate([16, 24, 16]);
@@ -1126,9 +1212,9 @@ export class PixiArrowsEngine {
 
     // 3. Hint animation
     if (this.hintedArrowId !== null) {
-      this.hintClock += dt;
+      if (!this.reducedMotion) this.hintClock += dt;
       this.drawHint();
-      keepRunning = true;
+      if (!this.reducedMotion && this.hintedArrowId !== null) keepRunning = true;
     }
 
     // 4. Update active animating arrows ONLY
@@ -1145,28 +1231,27 @@ export class PixiArrowsEngine {
           a.escapeDist += a.escapeVelocity * dt;
           if (a.escapeDist >= a.escapeMaxDist) {
             a.state = 'removed';
-            this.activeSet.delete(id);
-          } else {
-            keepRunning = true;
           }
         } else if (a.state === 'bumping') {
           a.bumpTime += dt;
           if (a.bumpTime >= a.bumpDuration) {
             a.state = 'idle';
             a.bumpTime = 0;
-            this.activeSet.delete(id);
-            this.markArrowChunkDirty(id);
-          } else {
-            keepRunning = true;
           }
-        } else if (a.hitFlash > 0) {
+        }
+
+        // A flashing blocker can also be bumped. The flash has its own lifetime
+        // and must finish before this arrow returns to the static layer.
+        if (a.hitFlash > 0) {
           a.hitFlash = Math.max(0, a.hitFlash - dt * 4.0);
-          if (a.hitFlash === 0) {
-            this.activeSet.delete(id);
-            this.markArrowChunkDirty(id);
-          } else {
-            keepRunning = true;
-          }
+        }
+        if (a.state === 'removed') {
+          this.activeSet.delete(id);
+        } else if (a.state === 'idle' && a.hitFlash === 0) {
+          this.activeSet.delete(id);
+          this.markArrowChunkDirty(id);
+        } else {
+          keepRunning = true;
         }
       }
     }
@@ -1351,7 +1436,7 @@ export class PixiArrowsEngine {
   };
 
   onPointerUp = (e) => {
-    if (!this.ready) return;
+    if (!this.ready || !this.activePointers.has(e.pointerId)) return;
     if (this.app.canvas.hasPointerCapture(e.pointerId)) {
       this.app.canvas.releasePointerCapture(e.pointerId);
     }
@@ -1359,12 +1444,7 @@ export class PixiArrowsEngine {
     const wasSingleTap =
       this.activePointers.size === 1 && !this.isDragging && this.dragStart !== null;
 
-    this.activePointers.delete(e.pointerId);
-
-    if (this.activePointers.size === 0) {
-      this.dragStart = null;
-      this.isDragging = false;
-    }
+    this.endPointer(e.pointerId);
 
     if (wasSingleTap && this.interactiveEnabled) {
       const gp = this.screenToGrid(e.clientX, e.clientY);
@@ -1376,12 +1456,27 @@ export class PixiArrowsEngine {
   };
 
   onPointerCancel = (e) => {
-    this.activePointers.delete(e.pointerId);
+    this.endPointer(e.pointerId);
+  };
+
+  endPointer(pointerId) {
+    if (!this.activePointers.delete(pointerId)) return;
     if (this.activePointers.size === 0) {
       this.dragStart = null;
       this.isDragging = false;
+    } else if (this.activePointers.size === 1) {
+      const pointer = this.activePointers.values().next().value;
+      this.dragStart = {
+        x: pointer.x,
+        y: pointer.y,
+        camX: this.camX,
+        camY: this.camY,
+      };
+      // Continuing a pinch is a drag, including when the remaining finger lifts.
+      this.isDragging = true;
+      this.pinchStartDist = 0;
     }
-  };
+  }
 
   onPointerLeave = () => {
     this.setHoveredArrow(null);

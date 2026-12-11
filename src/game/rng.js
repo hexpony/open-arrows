@@ -35,6 +35,6 @@ export function createRandomSeed() {
 }
 
 export function formatSeedCode(seed) {
-  const code = (seed >>> 0).toString(36).toUpperCase().slice(0, 6).padStart(4, '0');
+  const code = (seed >>> 0).toString(36).toUpperCase().padStart(4, '0');
   return `#${code}`;
 }
