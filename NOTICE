@@ -1,6 +1,6 @@
 THIRD-PARTY NOTICES
 
-This project includes the following third-party audio asset:
+This project includes the following third-party assets:
 
 1. "Good Morning"
    - File: public/audio/bgm-good-morning.ogg (originally "Cakeflaps - Good Morning.ogg")
@@ -8,3 +8,20 @@ This project includes the following third-party audio asset:
    - Source: https://opengameart.org/content/good-morning
    - License: CC0 1.0 Universal (Public Domain Dedication)
      https://creativecommons.org/publicdomain/zero/1.0/
+
+2. Fredoka font (weights 500, 600, 700)
+   - Distributed via @fontsource/fredoka 5.3.1
+   - Copyright 2016 The Fredoka Project Authors
+   - Source: https://github.com/hafontia/Fredoka-One
+   - License: SIL Open Font License 1.1
+   - Full license: public/licenses/fredoka-OFL.txt
+
+3. JetBrains Mono font (weights 500, 600, 700)
+   - Distributed via @fontsource/jetbrains-mono 5.3.1
+   - Copyright 2020 The JetBrains Mono Project Authors
+   - Source: https://github.com/JetBrains/JetBrainsMono
+   - License: SIL Open Font License 1.1
+   - Full license: public/licenses/jetbrains-mono-OFL.txt
+
+Fonts are self-hosted with the application. The license files above are
+included in the built web bundle under licenses/.

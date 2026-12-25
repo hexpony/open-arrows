@@ -3,7 +3,11 @@ import { BottomDock } from './components/BottomDock.jsx';
 import { GameOverlays, RestartConfirmModal } from './components/GameOverlays.jsx';
 import { SettingsModal } from './components/SettingsModal.jsx';
 import { TopBar } from './components/TopBar.jsx';
-import { gameAudio } from './game/audio.jsx';
+import { gameAudio } from './game/audio.js';
+import { publicAssetUrl } from './game/assets.js';
+import { createLevelGenerator } from './game/levelGeneration.js';
+import { createSessionTasks } from './game/sessionTasks.js';
+import { RUN_VERSION, GENERATOR_VERSION, readSavedRun, writeSavedRun, clearSavedRun, canRestoreRun } from './game/session.js';
 import { generateLevel } from './game/levelGenerator.js';
 import { PixiArrowsEngine } from './game/PixiArrowsEngine.js';
 import { createRandomSeed } from './game/rng.js';
@@ -101,7 +105,7 @@ function loadPrefs() {
 }
 
 export default function App() {
-  const initialPrefs = useRef(loadPrefs()).current;
+  const [initialPrefs] = useState(loadPrefs);
 
   const [maxHearts, setMaxHearts] = useState(initialPrefs.maxHearts);
   const [difficulty, setDifficulty] = useState(initialPrefs.difficulty);
@@ -125,12 +129,13 @@ export default function App() {
   const [splashState, setSplashState] = useState('visible');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [generationError, setGenerationError] = useState('');
+  const [savedRun, setSavedRun] = useState(readSavedRun);
+  const [saveWarning, setSaveWarning] = useState(false);
 
-  const deferInitialGen =
-    initialPrefs.customMode || initialPrefs.difficulty > 6;
-  const [level, setLevel] = useState(() =>
-    generateLevel(1, createRandomSeed(), deferInitialGen ? 1 : initialPrefs.difficulty)
-  );
+  // Only a small background board is synchronous; playable boards use a Worker.
+  const [level, setLevel] = useState(() => generateLevel(1, createRandomSeed(), 1));
   const [showGrid, setShowGrid] = useState(() => level.cols <= 10);
   const [hearts, setHearts] = useState(initialPrefs.maxHearts);
   const [heartShakeKey, setHeartShakeKey] = useState(0);
@@ -151,13 +156,55 @@ export default function App() {
   const maxHeartsRef = useRef(maxHearts);
   const phaseRef = useRef(phase);
   const heartsRef = useRef(hearts);
-  const generatedConfigRef = useRef(
-    deferInitialGen ? null : `preset:${initialPrefs.difficulty}`
-  );
+  const activeConfigRef = useRef(null);
+  const levelRef = useRef(level);
+  const elapsedRef = useRef(elapsedSeconds);
+  const tasksRef = useRef(null);
+  const generatingRef = useRef(false);
+  const generationRequestRef = useRef(0);
+  const endingRef = useRef(false);
+  const saveRef = useRef(() => {});
 
   maxHeartsRef.current = maxHearts;
   phaseRef.current = phase;
   heartsRef.current = hearts;
+  elapsedRef.current = elapsedSeconds;
+
+  const changePhase = useCallback((next) => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
+
+  const discardSavedRun = useCallback(() => {
+    clearSavedRun();
+    setSavedRun(null);
+    setSaveWarning(false);
+  }, []);
+
+  const persistRun = useCallback(() => {
+    const engine = engineRef.current;
+    const config = activeConfigRef.current;
+    if (!engine || !config || generatingRef.current || endingRef.current) return;
+    if (phaseRef.current !== 'playing' && phaseRef.current !== 'home') return;
+    const progress = engine.getProgress();
+    if (progress.removedArrowIds.length >= levelRef.current.arrows.length ||
+        (config.maxHearts > 0 && heartsRef.current === 0)) {
+      discardSavedRun();
+      return;
+    }
+    const run = {
+      version: RUN_VERSION,
+      generatorVersion: GENERATOR_VERSION,
+      seed: levelRef.current.seed,
+      config,
+      hearts: heartsRef.current,
+      elapsedSeconds: elapsedRef.current,
+      progress,
+    };
+    setSavedRun(run);
+    setSaveWarning(!writeSavedRun(run));
+  }, [discardSavedRun]);
+  saveRef.current = persistRun;
 
   useEffect(() => {
     if (initialPrefs.reducedMotion) {
@@ -233,14 +280,18 @@ export default function App() {
     };
     const onVisibilityChange = () => {
       gameAudio.setHidden(document.hidden);
+      if (document.hidden) saveRef.current();
     };
+    const onPageHide = () => saveRef.current();
     window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
     window.addEventListener('keydown', unlockOnce, { once: true });
     document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
     return () => {
       window.removeEventListener('pointerdown', unlockOnce);
       window.removeEventListener('keydown', unlockOnce);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
     };
   }, []);
 
@@ -264,14 +315,21 @@ export default function App() {
     const host = hostRef.current;
     if (!host) return;
 
+    const tasks = createSessionTasks({ generator: createLevelGenerator() });
+    tasksRef.current = tasks;
     const engine = new PixiArrowsEngine(host, {
       onSnapshot: (next) => {
         setSnapshot(next);
       },
-      onEscape: () => {
+      onEscape: (remainingArrows) => {
         gameAudio.playEscape();
+        if (remainingArrows === 0) {
+          endingRef.current = true;
+          discardSavedRun();
+        }
       },
       onCollision: () => {
+        if (phaseRef.current !== 'playing' || endingRef.current) return;
         gameAudio.playCollision();
         if (maxHeartsRef.current > 0) {
           const nextHearts = Math.max(0, heartsRef.current - 1);
@@ -280,19 +338,24 @@ export default function App() {
           setHeartShakeKey((k) => k + 1);
 
           if (nextHearts === 0) {
+            endingRef.current = true;
             engine.setInteractive(false);
-            window.setTimeout(() => {
+            discardSavedRun();
+            tasks.scheduleOutcome(() => {
               gameAudio.playLose();
-              setPhase('lost');
+              changePhase('lost');
             }, 280);
           }
         }
       },
       onLevelComplete: (stats) => {
+        if (phaseRef.current !== 'playing') return;
+        endingRef.current = true;
         setLastStats(stats);
         engine.setInteractive(false);
+        discardSavedRun();
         gameAudio.playWin();
-        setPhase('won');
+        changePhase('won');
       },
     });
 
@@ -304,9 +367,14 @@ export default function App() {
     engine.setShowGrid(level.cols <= 10);
     engine.loadLevel(level);
     engine.setInteractive(false);
-    void engine.init();
+    void engine.init().catch(() => {
+      if (!engine.destroyed) setGenerationError('The game could not start. Please reload or try another browser.');
+    });
 
     return () => {
+      saveRef.current();
+      tasks.dispose();
+      tasksRef.current = null;
       engine.destroy();
       engineRef.current = null;
     };
@@ -315,78 +383,144 @@ export default function App() {
 
   useEffect(() => {
     engineRef.current?.setInteractive(
-      phase === 'playing' && !settingsOpen && !restartConfirmOpen
+      phase === 'playing' && !settingsOpen && !restartConfirmOpen && !isGenerating && !generationError && !endingRef.current
     );
-  }, [phase, settingsOpen, restartConfirmOpen]);
+  }, [phase, settingsOpen, restartConfirmOpen, isGenerating, generationError]);
 
   useEffect(() => {
-    if (phase !== 'playing' || settingsOpen || restartConfirmOpen) return;
+    if (phase !== 'playing' || settingsOpen || restartConfirmOpen || isGenerating || generationError) return;
     const id = window.setInterval(() => {
       setElapsedSeconds((s) => s + 1);
     }, 1000);
     return () => window.clearInterval(id);
-  }, [phase, settingsOpen, restartConfirmOpen]);
+  }, [phase, settingsOpen, restartConfirmOpen, isGenerating, generationError]);
 
   useEffect(() => {
     engineRef.current?.setShowGrid(showGrid);
   }, [showGrid]);
 
-  const loadNewLevel = useCallback((nextLevel, startPlaying = true) => {
+  useEffect(() => {
+    if (phase === 'playing' && !isGenerating) {
+      if (snapshot.remainingArrows === 0) discardSavedRun();
+      else persistRun();
+    }
+  }, [phase, isGenerating, snapshot.moves, snapshot.mistakes, snapshot.remainingArrows, hearts, persistRun, discardSavedRun]);
+
+  useEffect(() => {
+    if (phase === 'playing' && elapsedSeconds % 5 === 0) persistRun();
+  }, [phase, elapsedSeconds, persistRun]);
+
+  const loadNewLevel = useCallback((nextLevel, config, resume = null) => {
+    activeConfigRef.current = config;
+    levelRef.current = nextLevel;
+    endingRef.current = false;
     setLevel(nextLevel);
-    const nextMax = maxHeartsRef.current;
-    setHearts(nextMax);
-    heartsRef.current = nextMax;
+    setMaxHearts(config.maxHearts);
+    maxHeartsRef.current = config.maxHearts;
+    const nextHearts = resume?.hearts ?? config.maxHearts;
+    setHearts(nextHearts);
+    heartsRef.current = nextHearts;
+    setElapsedSeconds(resume?.elapsedSeconds ?? 0);
+    elapsedRef.current = resume?.elapsedSeconds ?? 0;
     setHeartShakeKey(0);
-    setElapsedSeconds(0);
     setShowGrid(nextLevel.cols <= 10);
     engineRef.current?.setShowGrid(nextLevel.cols <= 10);
-    engineRef.current?.loadLevel(nextLevel);
-    if (startPlaying) {
-      setPhase('playing');
-    }
-  }, []);
+    engineRef.current?.loadLevel(nextLevel, resume?.progress ?? null);
+    changePhase('playing');
+  }, [changePhase]);
 
-  const buildLevel = useCallback(
-    (seedValue) => {
-      const dims = customMode ? { cols: customCols, rows: customRows } : null;
-      return generateLevel(1, seedValue, difficulty, dims);
-    },
-    [customMode, customCols, customRows, difficulty]
-  );
+  const startGame = useCallback(async (seed, config, resume = null) => {
+    if (!tasksRef.current || generatingRef.current) return;
+    if (endingRef.current && phaseRef.current === 'playing') return;
+    persistRun();
+    const requestId = ++generationRequestRef.current;
+    generatingRef.current = true;
+    setIsGenerating(true);
+    setGenerationError('');
+    setRestartConfirmOpen(false);
+    engineRef.current?.setInteractive(false);
+    try {
+      await tasksRef.current.startLevel({
+        levelNumber: 1,
+        seed,
+        difficultyLevel: config.difficultyLevel,
+        customDims: config.customDims,
+      }, nextLevel => {
+        if (resume && !canRestoreRun(resume, nextLevel)) {
+          discardSavedRun();
+          throw new Error('This saved puzzle cannot be restored. Please start a new puzzle.');
+        }
+        loadNewLevel(nextLevel, config, resume);
+        if (resume) {
+          setDifficulty(config.difficultyLevel);
+          setCustomMode(Boolean(config.customDims));
+          if (config.customDims) {
+            setCustomCols(config.customDims.cols);
+            setCustomRows(config.customDims.rows);
+          }
+        }
+      });
+    } catch (error) {
+      if (requestId === generationRequestRef.current) {
+        setGenerationError(resume
+          ? 'This saved puzzle could not be loaded. You can retry or start a new puzzle.'
+          : 'This puzzle could not be created. Please try again or choose a smaller board.');
+      }
+    } finally {
+      if (requestId === generationRequestRef.current) {
+        generatingRef.current = false;
+        setIsGenerating(false);
+        if (endingRef.current && phaseRef.current === 'playing' && activeConfigRef.current?.maxHearts > 0 && heartsRef.current === 0) {
+          changePhase('lost');
+        }
+      }
+    }
+  }, [persistRun, loadNewLevel, discardSavedRun, changePhase]);
+
+  const handleCancelGeneration = useCallback(() => {
+    generationRequestRef.current++;
+    tasksRef.current?.cancel();
+    generatingRef.current = false;
+    setIsGenerating(false);
+    if (endingRef.current && phaseRef.current === 'playing' && activeConfigRef.current?.maxHearts > 0 && heartsRef.current === 0) {
+      changePhase('lost');
+    }
+  }, [changePhase]);
 
   const handlePlay = useCallback(() => {
     gameAudio.playUiTap();
-    const configKey = customMode
-      ? `custom:${customCols}x${customRows}`
-      : `preset:${difficulty}`;
-    if (generatedConfigRef.current !== configKey) {
-      generatedConfigRef.current = configKey;
-      const fresh = buildLevel(createRandomSeed());
-      loadNewLevel(fresh, true);
-      return;
-    }
-    setPhase('playing');
-  }, [customMode, customCols, customRows, difficulty, buildLevel, loadNewLevel]);
+    void startGame(createRandomSeed(), {
+      difficultyLevel: difficulty,
+      customDims: customMode ? { cols: customCols, rows: customRows } : null,
+      maxHearts,
+    });
+  }, [startGame, difficulty, customMode, customCols, customRows, maxHearts]);
+
+  const handleResume = useCallback(() => {
+    if (savedRun) void startGame(savedRun.seed, savedRun.config, savedRun);
+  }, [savedRun, startGame]);
+
+  const handleBackHome = useCallback(() => {
+    persistRun();
+    tasksRef.current?.cancel();
+    changePhase('home');
+  }, [persistRun, changePhase]);
 
   const handleRestartLevel = useCallback(() => {
-    setRestartConfirmOpen(false);
-    const same = buildLevel(level.seed);
-    loadNewLevel(same, true);
-  }, [level.seed, buildLevel, loadNewLevel]);
+    if (activeConfigRef.current) void startGame(levelRef.current.seed, activeConfigRef.current);
+  }, [startGame]);
 
   const handleRequestRestart = useCallback(() => {
-    setRestartConfirmOpen(true);
+    if (!generatingRef.current && !(endingRef.current && phaseRef.current === 'playing')) {
+      setRestartConfirmOpen(true);
+    }
   }, []);
 
   const handleNewRandomLevel = useCallback(() => {
-    const fresh = buildLevel(createRandomSeed());
-    loadNewLevel(fresh, true);
-  }, [buildLevel, loadNewLevel]);
+    if (activeConfigRef.current) void startGame(createRandomSeed(), activeConfigRef.current);
+  }, [startGame]);
 
-  const handleNextLevel = useCallback(() => {
-    const next = buildLevel(createRandomSeed());
-    loadNewLevel(next, true);
-  }, [buildLevel, loadNewLevel]);
+  const handleNextLevel = handleNewRandomLevel;
 
   const handleHint = useCallback(() => {
     if (engineRef.current?.triggerHint()) {
@@ -406,22 +540,11 @@ export default function App() {
   const handleSelectMaxHearts = useCallback((nextCount) => {
     const normalized = normalizeHearts(nextCount);
     setMaxHearts(normalized);
-    maxHeartsRef.current = normalized;
-    setHearts(normalized);
-    heartsRef.current = normalized;
   }, []);
 
-  const handleSelectDifficulty = useCallback(
-    (nextDiff) => {
-      setDifficulty(nextDiff);
-      if (phaseRef.current === 'playing' && !customMode) {
-        generatedConfigRef.current = `preset:${nextDiff}`;
-        const fresh = generateLevel(1, createRandomSeed(), nextDiff);
-        loadNewLevel(fresh, true);
-      }
-    },
-    [customMode, loadNewLevel]
-  );
+  const handleSelectDifficulty = useCallback((nextDiff) => {
+    setDifficulty(normalizeDifficulty(nextDiff));
+  }, []);
 
   const handleChangeCustomSize = useCallback((nextCols, nextRows) => {
     setCustomCols(clampGridDim(nextCols, 20));
@@ -456,6 +579,15 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isGenerating) {
+        if (e.key === 'Escape') handleCancelGeneration();
+        return;
+      }
+      if (generationError) {
+        if (e.key === 'Escape') setGenerationError('');
+        return;
+      }
+      if (endingRef.current && phase === 'playing') return;
       if (e.key === 'Escape' && restartConfirmOpen) {
         setRestartConfirmOpen(false);
         return;
@@ -503,10 +635,13 @@ export default function App() {
     handleToggleGrid,
     handleResetCamera,
     handleNextLevel,
+    isGenerating,
+    generationError,
+    handleCancelGeneration,
   ]);
 
   return (
-    <main className="relative w-full h-full bg-white overflow-hidden select-none">
+    <main data-reduced-motion={String(reducedMotion)} className="relative w-full h-full bg-white overflow-hidden select-none">
       {/* Full-viewport 2-batch demand-driven PixiJS Canvas */}
       <div
         ref={hostRef}
@@ -522,7 +657,7 @@ export default function App() {
           hearts={hearts}
           maxHearts={maxHearts}
           heartShakeKey={heartShakeKey}
-          onBackHome={() => setPhase('home')}
+          onBackHome={handleBackHome}
           onRestart={handleRequestRestart}
           onOpenSettings={() => setSettingsOpen(true)}
         />
@@ -552,6 +687,9 @@ export default function App() {
         elapsedSeconds={elapsedSeconds}
         lastStats={lastStats}
         onPlay={handlePlay}
+        onResume={handleResume}
+        hasSavedRun={Boolean(savedRun)}
+        saveWarning={saveWarning}
         onSelectDifficulty={handleSelectDifficulty}
         onToggleCustomMode={setCustomMode}
         onChangeCustomSize={handleChangeCustomSize}
@@ -590,6 +728,26 @@ export default function App() {
         onChangeArrowSize={setArrowSize}
       />
 
+      {isGenerating && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-white/95 p-6" role="dialog" aria-modal="true" aria-labelledby="generating-heading">
+          <div className="w-full max-w-xs rounded-3xl bg-white border-2 border-[#CBD5E1] p-6 text-center shadow-xl">
+            <h2 id="generating-heading" className="text-xl font-bold text-[#1E293B]">Creating puzzle…</h2>
+            <p className="mt-2 text-sm text-[#64748B]" role="status">Larger boards can take a little longer.</p>
+            <button type="button" onClick={handleCancelGeneration} className="mt-5 min-h-[44px] w-full rounded-2xl border-2 border-[#CBD5E1] px-4 py-2 font-bold text-[#475569] cursor-pointer">Cancel</button>
+          </div>
+        </div>
+      )}
+
+      {generationError && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-white/95 p-6" role="alertdialog" aria-modal="true" aria-labelledby="generation-error-heading">
+          <div className="w-full max-w-xs rounded-3xl bg-white border-2 border-[#CBD5E1] p-6 text-center shadow-xl">
+            <h2 id="generation-error-heading" className="text-xl font-bold text-[#1E293B]">Could not load puzzle</h2>
+            <p className="mt-2 text-sm text-[#64748B]">{generationError}</p>
+            <button type="button" onClick={() => setGenerationError('')} className="mt-5 min-h-[44px] w-full rounded-2xl bg-[#3B5BDB] px-4 py-2 font-bold text-white cursor-pointer">Close</button>
+          </div>
+        </div>
+      )}
+
       {splashState !== 'done' && (
         <div
           onClick={() => setSplashState('done')}
@@ -598,7 +756,7 @@ export default function App() {
           }`}
         >
           <img
-            src="/hexpony-wordmark.svg"
+            src={publicAssetUrl('hexpony-wordmark.svg')}
             alt="hexpony"
             className="w-56 sm:w-72 h-auto"
           />

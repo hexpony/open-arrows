@@ -743,6 +743,66 @@ function scoreCandidate(candidate) {
   );
 }
 
+/**
+ * Small or narrow boards cannot always satisfy the candidate quality targets.
+ * Fill parallel lines with arrows facing the same way within each line. The
+ * outermost arrow in every line can always leave, so peeling each line from its
+ * chosen edge is a constructive solution for any supported board dimensions.
+ */
+function buildFallbackLevel(levelNumber, seed, spec) {
+  const rng = new SeededRNG(seed);
+  const horizontal = spec.cols >= spec.rows;
+  const lineLength = horizontal ? spec.cols : spec.rows;
+  const lineCount = horizontal ? spec.rows : spec.cols;
+  const arrows = [];
+  let peelWaves = 0;
+
+  for (let line = 0; line < lineCount; line++) {
+    const forward = rng.next() < 0.5;
+    const direction = horizontal
+      ? forward ? 'RIGHT' : 'LEFT'
+      : forward ? 'DOWN' : 'UP';
+    let position = 0;
+    let lineArrows = 0;
+
+    while (position < lineLength) {
+      const remaining = lineLength - position;
+      let length = remaining <= 3
+        ? remaining
+        : rng.int(2, Math.min(spec.maxLen, remaining));
+      // Avoid leaving a one-cell fragment after a longer arrow.
+      if (remaining - length === 1) length++;
+
+      const cells = [];
+      for (let offset = 0; offset < length; offset++) {
+        cells.push(horizontal
+          ? { x: position + offset, y: line }
+          : { x: line, y: position + offset });
+      }
+      if (!forward) cells.reverse();
+      arrows.push({ id: arrows.length, direction, cells });
+      position += length;
+      lineArrows++;
+    }
+
+    peelWaves = Math.max(peelWaves, lineArrows);
+  }
+
+  return {
+    levelNumber,
+    difficultyLabel: spec.difficultyLabel,
+    seed,
+    seedCode: formatSeedCode(seed),
+    cols: spec.cols,
+    rows: spec.rows,
+    arrows,
+    peelWaves,
+    bendRatio: 0,
+    avgLength: spec.cols * spec.rows / arrows.length,
+    fillRatio: 1,
+  };
+}
+
 export function generateLevel(levelNumber, seed, difficultyLevel = 3, customDims = null) {
   const spec = getBoardSpec(difficultyLevel, customDims);
   if (spec.cols === 1 && spec.rows === 1) {
@@ -802,5 +862,7 @@ export function generateLevel(levelNumber, seed, difficultyLevel = 3, customDims
     currentSeed = (currentSeed + 7919) >>> 0;
   }
 
-  throw new Error('Failed to generate solvable level');
+  // Quality targets must not prevent a valid custom board from being playable.
+  // Use the original seed so replaying the returned seed follows the same path.
+  return buildFallbackLevel(levelNumber, seed >>> 0, spec);
 }
